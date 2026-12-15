@@ -1,0 +1,32 @@
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -3589,12 +3589,11 @@
+ 			volatile uint32_t *drow = dst + (uint64_t)y * dw;
+ 			for (uint32_t x = 0; x + 4 <= fWidth; x += 4) {
+ 				uint32_t c0 = srow[x], c1 = srow[x + 1], c2 = srow[x + 2], c3 = srow[x + 3];
+-				uint32_t w0 = ((c0 >> 16) & 0xffu) | (((c0 >> 8) & 0xffu) << 8) |
+-				    ((c0 & 0xffu) << 16) | ((c1 & 0xff0000u) << 8);
+-				uint32_t w1 = ((c1 >> 8) & 0xffu) | ((c1 & 0xffu) << 8) |
+-				    (c2 & 0xff0000u) | ((c2 & 0xff00u) << 16);
+-				uint32_t w2 = (c2 & 0xffu) | ((c3 & 0xff0000u) >> 8) |
+-				    ((c3 & 0xff00u) << 8) | ((c3 & 0xffu) << 24);
++				/* The XZ2 Compact panel scans BGR888 bytes: B0 G0 R0 B1 | G1 R1 B2 G2 | R2 B3 G3 R3. */
++				uint32_t w0 = (c0 & 0x00ffffffu) | ((c1 & 0xffu) << 24);
++				uint32_t w1 = ((c1 >> 8) & 0xffffu) | ((c2 & 0xffffu) << 16);
++				uint32_t w2 = ((c2 >> 16) & 0xffu) | ((c3 & 0xffu) << 8) |
++				    ((c3 & 0xff00u) << 8) | ((c3 >> 16) & 0xffu) << 24;
+ 				volatile uint32_t *o = drow + (x >> 2) * 3;
+ 				o[0] = w0;
+ 				o[1] = w1;
+@@ -3608,9 +3607,9 @@
+ 			volatile uint8_t *drow = dst + (uint64_t)y * fPanelStride;
+ 			for (uint32_t x = 0; x < fWidth; x++) {
+ 				uint32_t c = srow[x];
+-				drow[x * 3] = (uint8_t)(c >> 16);
++				drow[x * 3] = (uint8_t)c;
+ 				drow[x * 3 + 1] = (uint8_t)(c >> 8);
+-				drow[x * 3 + 2] = (uint8_t)c;
++				drow[x * 3 + 2] = (uint8_t)(c >> 16);
+ 			}
+ 		}
+ 	}
