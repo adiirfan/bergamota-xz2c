@@ -1,0 +1,31 @@
+--- a/bsd/dev/bergamota_touch.c
++++ b/bsd/dev/bergamota_touch.c
+@@ -1116,7 +1116,7 @@
+ 
+ static uint8_t ap_f01_q, ap_f01_cmd, ap_f01_c, ap_f01_d;
+ static uint8_t ap_f12_q, ap_f12_c, ap_f12_d;
+-#define AP_F12_REGS 32
++#define AP_F12_REGS 64
+ static uint16_t ap_coff[AP_F12_REGS], ap_csize[AP_F12_REGS];
+ static uint16_t ap_doff[AP_F12_REGS], ap_dsize[AP_F12_REGS];
+ static uint8_t ap_cnsub[AP_F12_REGS], ap_dnsub[AP_F12_REGS];
+@@ -1387,6 +1387,19 @@
+ 			ap_dtotal = ap_doff[i] + ap_dsize[i];
+ 		}
+ 	}
++	/* F12 control28 is Report Enable: type + X/Y LSB/MSB (0x1f). Without it
++	 * the sensor leaves the 2D data registers at zero. */
++	if (ap_coff[28] != 0xffff && ap_csize[28] != 0) {
++		uint8_t cur = 0, rb = 0;
++		int rerr = ap_rmi_read((uint8_t)(ap_f12_c + ap_coff[28]), &cur, 1);
++		int werr = ap_rmi_write((uint8_t)(ap_f12_c + ap_coff[28]), 0x1f);
++		(void)ap_rmi_read((uint8_t)(ap_f12_c + ap_coff[28]), &rb, 1);
++		printf("BERGAMOTA TOUCH: F12 control28 off=%u size=%u %#x -> 0x1f readback=%#x rerr=%d werr=%d\n",
++		    ap_coff[28], ap_csize[28], cur, rb, rerr, werr);
++	} else {
++		printf("BERGAMOTA TOUCH: F12 control28 not present off=%#x size=%u\n",
++		    ap_coff[28], ap_csize[28]);
++	}
+ 	printf("BERGAMOTA TOUCH: F12 q=%#x c=%#x d=%#x raw=%dx%d\n",
+ 	    ap_f12_q, ap_f12_c, ap_f12_d, ap_xraw, ap_yraw);
+ 	return ap_dsize[1] != 0 && ap_doff[1] != 0xffff;
