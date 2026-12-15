@@ -1,0 +1,76 @@
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -59,6 +59,7 @@
+ }
+ extern "C" void (*bergamota_fb_panic_hook)(void);   /* osfmk/console/serial_console.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" void bergamota_busy_init(void);          /* iokit/Kernel/arm/BergamotaBusy.cpp (boot-arg bergamotabusy=N) */
+ #include "../../../bsd/dev/bergamota_board.h"
+ #include "../../../bsd/dev/bergamota_spmi.h"
+@@ -699,7 +700,7 @@
+ 			return false;
+ 		}
+ 		surfacePhys = scratchPhys;
+-		fPanelVA = ml_io_map((vm_offset_t)fPhys, (vm_size_t)panelBytes);
++		fPanelVA = ml_io_map_wcomb((vm_offset_t)fPhys, (vm_size_t)panelBytes);
+ 		if (fPanelVA == 0) {
+ 			IOLog("BERGAMOTA FB: 24 bpp panel map failed\n");
+ 			return false;
+@@ -3557,17 +3558,47 @@
+ 	if (fPanelVA == 0) {
+ 		return;
+ 	}
++	/*
++	 * 24 bpp RGB888 panel output: the internal surface is BGRA in a write-combined
++	 * scratch mapping, the panel mapping is write-combined too.  Pack four source
++	 * pixels into three 32-bit destination words per loop (word-aligned stride
++	 * 3240): byte-at-a-time stores to the old uncached mapping took 4 seconds per
++	 * frame, which stalled the display work loop after a few frames.
++	 */
++	__asm__ volatile("dsb sy" ::: "memory");
+ 	const uint32_t *src = (const uint32_t *)fPixels;
+-	volatile uint8_t *dst = (volatile uint8_t *)fPanelVA;
+ 	const uint32_t sw = fRowBytes / 4;
+-	for (uint32_t y = 0; y < fHeight; y++) {
+-		const uint32_t *srow = src + (uint64_t)y * sw;
+-		volatile uint8_t *drow = dst + (uint64_t)y * fPanelStride;
+-		for (uint32_t x = 0; x < fWidth; x++) {
+-			uint32_t c = srow[x];
+-			drow[x * 3] = (uint8_t)(c >> 16);
+-			drow[x * 3 + 1] = (uint8_t)(c >> 8);
+-			drow[x * 3 + 2] = (uint8_t)c;
++	if ((fWidth & 3u) == 0 && (fPanelStride & 3u) == 0) {
++		volatile uint32_t *dst = (volatile uint32_t *)fPanelVA;
++		const uint32_t dw = fPanelStride / 4;
++		for (uint32_t y = 0; y < fHeight; y++) {
++			const uint32_t *srow = src + (uint64_t)y * sw;
++			volatile uint32_t *drow = dst + (uint64_t)y * dw;
++			for (uint32_t x = 0; x + 4 <= fWidth; x += 4) {
++				uint32_t c0 = srow[x], c1 = srow[x + 1], c2 = srow[x + 2], c3 = srow[x + 3];
++				uint32_t w0 = ((c0 >> 16) & 0xffu) | (((c0 >> 8) & 0xffu) << 8) |
++				    ((c0 & 0xffu) << 16) | ((c1 & 0xff0000u) << 8);
++				uint32_t w1 = ((c1 >> 8) & 0xffu) | ((c1 & 0xffu) << 8) |
++				    (c2 & 0xff0000u) | ((c2 & 0xff00u) << 16);
++				uint32_t w2 = (c2 & 0xffu) | ((c3 & 0xff0000u) >> 8) |
++				    ((c3 & 0xff00u) << 8) | ((c3 & 0xffu) << 24);
++				volatile uint32_t *o = drow + (x >> 2) * 3;
++				o[0] = w0;
++				o[1] = w1;
++				o[2] = w2;
++			}
++		}
++	} else {
++		volatile uint8_t *dst = (volatile uint8_t *)fPanelVA;
++		for (uint32_t y = 0; y < fHeight; y++) {
++			const uint32_t *srow = src + (uint64_t)y * sw;
++			volatile uint8_t *drow = dst + (uint64_t)y * fPanelStride;
++			for (uint32_t x = 0; x < fWidth; x++) {
++				uint32_t c = srow[x];
++				drow[x * 3] = (uint8_t)(c >> 16);
++				drow[x * 3 + 1] = (uint8_t)(c >> 8);
++				drow[x * 3 + 2] = (uint8_t)c;
++			}
+ 		}
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
