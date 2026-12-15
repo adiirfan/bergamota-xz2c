@@ -1,0 +1,20 @@
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -709,7 +709,7 @@
+ 		}
+ 		surfacePhys = scratchPhys;
+ 		fPanelMem = IOMemoryDescriptor::withPhysicalAddress(fPhys, (IOByteCount)panelBytes, kIODirectionInOut);
+-		if (fPanelMem == NULL || (fPanelMap = fPanelMem->map(kIOMapDefaultCache)) == NULL) {
++		if (fPanelMem == NULL || (fPanelMap = fPanelMem->map(kIOMapCopybackCache)) == NULL) {
+ 			IOLog("BERGAMOTA FB: 24 bpp panel map failed\n");
+ 			OSSafeReleaseNULL(fPanelMem);
+ 			return false;
+@@ -721,7 +721,7 @@
+ 	}
+ 	fSurface = bergamota_surface_create_physical(surfacePhys, fWidth, fHeight, fRowBytes, BERGAMOTA_FB_FORMAT_BGRA);
+ 	if (fSurface != NULL && fPanelBpp == 3) {
+-		fSurface->mapCache = kIOMapDefaultCache;
++		fSurface->mapCache = kIOMapCopybackCache;
+ 	}
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+ 	fWorkLoop = IOWorkLoop::workLoop();
