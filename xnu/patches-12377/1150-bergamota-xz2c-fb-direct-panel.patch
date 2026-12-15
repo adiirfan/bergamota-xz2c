@@ -1,0 +1,134 @@
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -555,6 +555,7 @@
+ 	void panelPresent(void);
+ 	void presentScaled(BergamotaSurface *s, uintptr_t src, int32_t sx, int32_t sy,
+ 	    int32_t dx, int32_t dy, int32_t w, int32_t h);
++	bool presentDirectPanel(const uint8_t *rec, uint32_t mask);
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+@@ -3547,6 +3548,102 @@
+ 	}
+ }
+ 
++/* XZ2 Compact 24bpp panel fast path: one full-screen BGRA layer -> scaled BGR888 panel in a single pass.
++ * Avoids the 1080x2160 BGRA scratch round trip (presentScaled + panelPresent) on every swap. */
++bool
++AppleCLCD::presentDirectPanel(const uint8_t *rec, uint32_t mask)
++{
++	if (fFlip || fHw || fPanelBpp != 3 || fPanelVA == 0 || fScale == 0 || fPadX != 0 || fPadY != 0 ||
++	    (fWidth & 3u) != 0 || (fPanelStride & 3u) != 0) {
++		return false;
++	}
++	uint32_t id = 0;
++	for (uint32_t layer = 0; layer < BERGAMOTA_FB_LAYERS; layer++) {
++		if (!(mask & (1u << layer))) {
++			continue;
++		}
++		uint32_t lid = get32(rec, 0x54 + 4 * layer);
++		if (lid == 0) {
++			continue;
++		}
++		if (id != 0) {
++			return false;   /* more than one layer: let the generic compositor handle it */
++		}
++		id = lid;
++	}
++	if (id == 0) {
++		return false;
++	}
++	const uint8_t *a = rec + 0x64;
++	const uint8_t *b = rec + 0xc4;
++	int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
++	int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
++	int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
++	if (dx != 0 || dy != 0 || sx != 0 || sy != 0 || w != (int32_t)fLogicalW || h != (int32_t)fLogicalH) {
++		return false;
++	}
++	BergamotaSurface *s = bergamota_surface_copy(id);
++	if (s == NULL) {
++		return false;
++	}
++	bool ok = false;
++	uintptr_t src = s->kernelAddress();
++	uint64_t last = (uint64_t)s->offset + (uint64_t)(h - 1) * s->bytesPerRow + (uint64_t)w * 4;
++	if (src != 0 && s->pixelFormat == BERGAMOTA_FB_FORMAT_BGRA && s->bytesPerElement == 4 &&
++	    s->elementWidth == 1 && s->elementHeight == 1 && s->memory != NULL &&
++	    last + s->wrapDelta <= s->memory->getLength() && s->bytesPerRow >= (uint32_t)w * 4) {
++		/* Map each panel column to a source column (nearest neighbour, same as presentScaled). */
++		for (uint32_t px = 0; px < fWidth; px++) {
++			uint32_t lx = (uint32_t)((uint64_t)px * fScaleXDen / fScaleXNum);
++			if (lx >= (uint32_t)w) {
++				lx = (uint32_t)w - 1;
++			}
++			fXMap[px] = lx;
++		}
++		const uint8_t *base = (const uint8_t *)(src + s->offset);
++		uint32_t stride = s->bytesPerRow;
++		uint32_t *dst = (uint32_t *)fPanelVA;
++		uint32_t dw = fPanelStride / 4;
++		for (uint32_t py = 0; py < fHeight; py++) {
++			uint32_t ly = (uint32_t)((uint64_t)py * fScaleYDen / fScaleYNum);
++			if (ly >= (uint32_t)h) {
++				ly = (uint32_t)h - 1;
++			}
++			const uint32_t *srow = (const uint32_t *)(base + (uint64_t)ly * stride);
++			uint32_t *drow = dst + (uint64_t)py * dw;
++			uint32_t out = 0;
++			uint32_t px = 0;
++			for (; px + 4 <= fWidth; px += 4) {
++				uint32_t c0 = srow[fXMap[px]];
++				uint32_t c1 = srow[fXMap[px + 1]];
++				uint32_t c2 = srow[fXMap[px + 2]];
++				uint32_t c3 = srow[fXMap[px + 3]];
++				/* BGRA source -> BGR888 panel bytes: B0 G0 R0 B1 | G1 R1 B2 G2 | R2 B3 G3 R3 */
++				uint32_t w0 = (c0 & 0x00ffffffu) | ((c1 & 0xffu) << 24);
++				uint32_t w1 = ((c1 >> 8) & 0xffffu) | ((c2 & 0xffffu) << 16);
++				uint32_t w2 = ((c2 >> 16) & 0xffu) | ((c3 & 0xffu) << 8) |
++				    ((c3 & 0xff00u) << 8) | (((c3 >> 16) & 0xffu) << 24);
++				drow[out] = w0;
++				drow[out + 1] = w1;
++				drow[out + 2] = w2;
++				out += 3;
++			}
++			volatile uint8_t *db = (volatile uint8_t *)(drow + out);
++			for (; px < fWidth; px++) {
++				uint32_t c = srow[fXMap[px]];
++				db[0] = (uint8_t)c;
++				db[1] = (uint8_t)(c >> 8);
++				db[2] = (uint8_t)(c >> 16);
++				db += 3;
++			}
++		}
++		bergamota_dma_sync_va((const void *)fPanelVA, (size_t)fPanelBytes);
++		ok = true;
++	}
++	s->release();
++	return ok;
++}
++
+ void
+ AppleCLCD::quietConsole(void)
+ {
+@@ -3651,6 +3748,20 @@
+ 	}
+ 	fEmptyBlackArmed = false;
+ 	uint64_t tcp0 = mach_absolute_time(), tlw0 = fSt.latchWaitAbs, thd0 = fHudDrawAbs;
++	if (!fFlip && !fHw && fPanelBpp == 3 && fScale != 0 && fPadX == 0 && fPadY == 0 &&
++	    presentDirectPanel(rec, mask)) {
++		uint64_t tcpd = mach_absolute_time() - tcp0;
++		fSt.copy++;
++		fSt.copyAbs += tcpd;
++		if (tcpd > fSt.copyMaxAbs) {
++			fSt.copyMaxAbs = tcpd;
++		}
++		fCopyFrames++;
++		if (fZc && ((fZcFrames + fCopyFrames) & 255) == 0) {
++			zcStats("counters");
++		}
++		return;
++	}
+ 	uint32_t back = 0;
+ 	if (fFlip) {
+ 		back = fFront == 1 ? 2 : 1;
