@@ -9,7 +9,7 @@
 #include "charge.h"
 #include "artdraw.h"
 
-static uint32_t host_fb[FB_H * FB_STRIDE / 4];
+static uint8_t host_fb[FB_H * FB_STRIDE];
 
 static void dump(const char *path)
 {
@@ -17,10 +17,16 @@ static void dump(const char *path)
 	if (!f)
 		return;
 	fprintf(f, "P6 %d %d 255\n", FB_W, FB_H);
-	for (int i = 0; i < FB_W * FB_H; i++) {
-		unsigned char px[3] = { host_fb[i] >> 16, host_fb[i] >> 8, host_fb[i] };
-		fwrite(px, 1, 3, f);
-	}
+	for (int y = 0; y < FB_H; y++)
+		for (int x = 0; x < FB_W; x++) {
+#if FB_BPP == 24
+			unsigned char px[3] = { host_fb[y * FB_STRIDE + x * 3], host_fb[y * FB_STRIDE + x * 3 + 1], host_fb[y * FB_STRIDE + x * 3 + 2] };
+#else
+			uint32_t c = *(uint32_t *)&host_fb[y * FB_STRIDE + x * 4];
+			unsigned char px[3] = { (unsigned char)(c >> 16), (unsigned char)(c >> 8), (unsigned char)c };
+#endif
+			fwrite(px, 1, 3, f);
+		}
 	fclose(f);
 }
 

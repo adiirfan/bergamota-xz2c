@@ -1,15 +1,26 @@
 #pragma once
 /*
  * Board selection: build.sh passes -DBOARD_BERYLLIUM for the Poco F1
- * (xiaomi beryllium, SDM845); the default is sweet (SM7150).
+ * (xiaomi beryllium, SDM845), -DBOARD_XZ2C for the Sony Xperia XZ2 Compact
+ * (apollo, SDM845); the default is sweet (SM7150).
  * Every value comes from the board's mainline/downstream device tree.
  */
-#if defined(BOARD_BERYLLIUM)
+#if defined(BOARD_XZ2C)
+#define BOARD_NAME		"apollo"
+/* reserved-memory cont_splash_region@9d400000, 1080x2160 RGB888 (24 bpp) */
+#define FB_BASE			0x9d400000UL
+#define FB_W			1080
+#define FB_H			2160
+#define FB_BPP			24
+/* sdm845 imem@146bf000, restart_reason@65c */
+#define IMEM_RESTART_REASON	0x146bf65cUL
+#elif defined(BOARD_BERYLLIUM)
 #define BOARD_NAME		"beryllium"
 /* reserved-memory cont_splash_mem@9d400000, simple-framebuffer 1080x2246 */
 #define FB_BASE			0x9d400000UL
 #define FB_W			1080
 #define FB_H			2246
+#define FB_BPP			32
 /* sdm845 imem@146bf000, restart_reason@65c */
 #define IMEM_RESTART_REASON	0x146bf65cUL
 #else
@@ -18,11 +29,12 @@
 #define FB_BASE			0x9c000000UL
 #define FB_W			1080
 #define FB_H			2400
+#define FB_BPP			32
 /* qcom,msm-imem restart_reason@65c */
 #define IMEM_RESTART_REASON	0x146aa65cUL
 #endif
 
-#define FB_STRIDE		(FB_W * 4)	/* a8r8g8b8, matches mainline simplefb */
+#define FB_STRIDE		(FB_W * (FB_BPP / 8))
 #define FB_PHYS			FB_BASE
 
 /* Same on SM7150 and SDM845 */

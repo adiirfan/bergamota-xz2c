@@ -16,7 +16,11 @@
 /* First text row: rows 0-1 sit under the notch/status area. */
 #define TOP_ROWS 2
 
-extern volatile uint32_t *con_fb;
+extern volatile uint8_t *con_fb;
+
+/* Framebuffer access: 32 bpp a8r8g8b8 on sweet/beryllium, 24 bpp RGB888 on xz2c. */
+uint32_t fb_get(int x, int y);
+void fb_put(int x, int y, uint32_t c);
 
 void con_clear(uint32_t bg);
 /* The background text rows and log windows are drawn on, without clearing (screens that paint their own ground). */
@@ -26,7 +30,7 @@ void con_skip(void);
 void con_replay(void);
 /* Like con_replay, but only the last n lines. */
 void con_replay_tail(unsigned n);
-void con_rect(int x, int y, int w, int h, uint32_t c);	/* clipped solid fill, 32-bit stores */
+void con_rect(int x, int y, int w, int h, uint32_t c);	/* clipped solid fill */
 /* Text at pixel position, transparent background; spacing = extra px between glyphs. */
 void con_text(int x, int y, int scale, int spacing, uint32_t fg, const char *s);
 int con_text_w(const char *s, int scale, int spacing);

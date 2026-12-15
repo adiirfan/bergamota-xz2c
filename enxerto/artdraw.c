@@ -20,11 +20,6 @@ static inline uint32_t mix(uint32_t bg, uint32_t fg, unsigned a15)
 	return 0xff000000U | r << 16 | g << 8 | b;
 }
 
-static inline volatile uint32_t *px(int x, int y)
-{
-	return con_fb + y * (FB_STRIDE / 4) + x;
-}
-
 /* One GRID x GRID tile of the ground, the dot anti-aliased by 4x4 supersampling. */
 static uint32_t tile[GRID * GRID];
 static int tile_ready;
@@ -55,10 +50,9 @@ void art_ground(int x, int y, int w, int h)
 	if (y + h > FB_H) h = FB_H - y;
 	for (int j = y; j < y + h; j++) {
 		const uint32_t *row = tile + (j % GRID) * GRID;
-		volatile uint32_t *d = px(x, j);
 		int tx = x % GRID;
 		for (int i = 0; i < w; i++) {
-			d[i] = row[tx];
+			fb_put(x + i, j, row[tx]);
 			if (++tx == GRID)
 				tx = 0;
 		}
@@ -75,10 +69,8 @@ static void blit_rle4(const unsigned char *p, int w, int h, int x0, int y0, uint
 			if (a && sy >= clip0 && sy < clip1 && sy >= 0 && sy < FB_H)
 				for (unsigned k = 0; k < n; k++) {
 					int sx = x0 + x + (int)k;
-					if (sx >= 0 && sx < FB_W) {
-						volatile uint32_t *d = px(sx, sy);
-						*d = mix(*d, color, a);
-					}
+					if (sx >= 0 && sx < FB_W)
+						fb_put(sx, sy, mix(fb_get(sx, sy), color, a));
 				}
 			x += (int)n;
 		}
@@ -146,7 +138,6 @@ void art_portrait_rows(int x0, int y0, int w, int row0, int row1)
 		const unsigned char *mrow_p = art_newton_mask + mrow * ((ART_NEWTON_MCOLS + 7) / 8);
 		const unsigned char *cells = art_newton + row * ART_NEWTON_COLS;
 		const unsigned char *spot = art_spot16 + fy * 16;
-		volatile uint32_t *d = px(0, sy);
 		for (int x = 0; x < w; x++) {
 			int sx = x0 + x;
 			if (sx < 0 || sx >= FB_W)
@@ -157,7 +148,7 @@ void art_portrait_rows(int x0, int y0, int w, int row0, int row1)
 				break;
 			if (!(mrow_p[mcol >> 3] >> (mcol & 7) & 1))
 				continue;
-			d[sx] = spot[(cxf >> 12) & 15] < cells[col] ? ID_INK : ID_PAPER;
+			fb_put(sx, sy, spot[(cxf >> 12) & 15] < cells[col] ? ID_INK : ID_PAPER);
 		}
 	}
 }
@@ -213,10 +204,9 @@ void art_dissolve(int y0, int h, uint32_t color, int row0, int row1)
 		unsigned d = (unsigned)((y + 1) * 256 / h);	/* ink coverage 0..256, eased in: the first dots stay small */
 		d = d * d / 256;
 		const unsigned char *spot = art_spot16 + (y % DISSOLVE_CELL) * 16 / DISSOLVE_CELL * 16;
-		volatile uint32_t *row = px(0, sy);
 		for (int x = 0; x < FB_W; x++)
 			if (spot[(x % DISSOLVE_CELL) * 16 / DISSOLVE_CELL] < d)
-				row[x] = color;
+				fb_put(x, sy, color);
 	}
 }
 
@@ -283,10 +273,8 @@ void art_text(enum art_font f, int x, int y, uint32_t color, const char *s)
 			for (int xx = 0; xx < gw; xx++) {
 				int i = yy * gw + xx, sx = x + xx;
 				unsigned a = (g[i >> 1] >> ((i & 1) * 4)) & 15;
-				if (a && sx >= 0 && sx < FB_W) {
-					volatile uint32_t *d = px(sx, sy);
-					*d = mix(*d, color, a);
-				}
+				if (a && sx >= 0 && sx < FB_W)
+					fb_put(sx, sy, mix(fb_get(sx, sy), color, a));
 			}
 		}
 	}
@@ -309,9 +297,8 @@ void art_rrect(int x, int y, int w, int h, int r, uint32_t color)
 			if (sx < 0 || sx >= FB_W)
 				continue;
 			int dx = i < r ? r - i : (i >= w - r ? i - (w - r - 1) : 0);
-			volatile uint32_t *d = px(sx, sy);
 			if (!dx || !dy) {
-				*d = color;
+				fb_put(sx, sy, color);
 				continue;
 			}
 			/* corner: 4x4 supersampled coverage of the quarter circle */
@@ -323,7 +310,7 @@ void art_rrect(int x, int y, int w, int h, int r, uint32_t color)
 						in++;
 				}
 			if (in)
-				*d = mix(*d, color, in * 15 / 16);
+				fb_put(sx, sy, mix(fb_get(sx, sy), color, in * 15 / 16));
 		}
 	}
 }

@@ -11,7 +11,7 @@ static int SCALE = 3;
 #define MARGIN		24
 #define LABEL_COLS	8
 
-volatile uint32_t *con_fb = (volatile uint32_t *)FB_BASE;
+volatile uint8_t *con_fb = (volatile uint8_t *)FB_BASE;
 static uint32_t con_bg;
 static int row;
 /* Text window (boot screen log): base_y pixel origin, win_rows lines (0 = full screen, <0 = muted). */
@@ -52,13 +52,37 @@ void con_set_bg(uint32_t bg)
 	con_bg = bg;
 }
 
+uint32_t fb_get(int x, int y)
+{
+	if (x < 0 || x >= FB_W || y < 0 || y >= FB_H)
+		return 0;
+#if FB_BPP == 24
+	volatile uint8_t *p = con_fb + (unsigned)y * FB_STRIDE + (unsigned)x * 3;
+	return (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+#else
+	return *(volatile uint32_t *)(con_fb + (unsigned)y * FB_STRIDE + (unsigned)x * 4);
+#endif
+}
+
+void fb_put(int x, int y, uint32_t c)
+{
+	if (x < 0 || x >= FB_W || y < 0 || y >= FB_H)
+		return;
+#if FB_BPP == 24
+	volatile uint8_t *p = con_fb + (unsigned)y * FB_STRIDE + (unsigned)x * 3;
+	p[0] = (uint8_t)(c >> 16);
+	p[1] = (uint8_t)(c >> 8);
+	p[2] = (uint8_t)c;
+#else
+	*(volatile uint32_t *)(con_fb + (unsigned)y * FB_STRIDE + (unsigned)x * 4) = c;
+#endif
+}
+
 void con_clear(uint32_t bg)
 {
-	for (int y = 0; y < FB_H; y++) {
-		volatile uint32_t *line = con_fb + y * (FB_STRIDE / 4);
+	for (int y = 0; y < FB_H; y++)
 		for (int x = 0; x < FB_W; x++)
-			line[x] = bg;
-	}
+			fb_put(x, y, bg);
 	con_bg = bg;
 	row = TOP_ROWS;
 	base_y = MARGIN;
@@ -71,11 +95,9 @@ void con_rect(int x, int y, int w, int h, uint32_t c)
 	if (y < 0) { h += y; y = 0; }
 	if (x + w > FB_W) w = FB_W - x;
 	if (y + h > FB_H) h = FB_H - y;
-	for (int j = 0; j < h; j++) {
-		volatile uint32_t *line = con_fb + (y + j) * (FB_STRIDE / 4) + x;
+	for (int j = 0; j < h; j++)
 		for (int i = 0; i < w; i++)
-			line[i] = c;
-	}
+			fb_put(x + i, y + j, c);
 }
 
 /* Glyph with transparent background, scaled; one aligned 32-bit store per lit pixel. */
@@ -96,9 +118,8 @@ static void glyph(int x0, int y0, int scale, char ch, uint32_t fg)
 				int y = y0 + gy * scale + sy;
 				if (y >= FB_H)
 					return;
-				volatile uint32_t *p = con_fb + y * (FB_STRIDE / 4) + x;
 				for (int sx = 0; sx < scale; sx++)
-					p[sx] = fg;
+					fb_put(x + sx, y, fg);
 			}
 		}
 	}
@@ -156,12 +177,9 @@ static void put_char(int col, char ch, uint32_t fg)
 	for (int gy = 0; gy < 16; gy++)
 		for (int gx = 0; gx < 8; gx++) {
 			uint32_t c = (g[gy] & (0x80 >> gx)) ? fg : con_bg;
-			for (int sy = 0; sy < SCALE; sy++) {
-				volatile uint32_t *p = con_fb + (y0 + gy * SCALE + sy) * (FB_STRIDE / 4)
-						       + x0 + gx * SCALE;
+			for (int sy = 0; sy < SCALE; sy++)
 				for (int sx = 0; sx < SCALE; sx++)
-					p[sx] = c;
-			}
+					fb_put(x0 + gx * SCALE + sx, y0 + gy * SCALE + sy, c);
 		}
 }
 

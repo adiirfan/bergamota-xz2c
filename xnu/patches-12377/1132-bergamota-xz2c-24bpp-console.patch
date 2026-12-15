@@ -1,0 +1,190 @@
+--- a/osfmk/arm64/bergamota_early.c
++++ b/osfmk/arm64/bergamota_early.c
+@@ -19,8 +19,9 @@
+  */
+ #define EARLY_BLOCK_PA 0x9c000000ull
+ #define EARLY_BLOCK_SIZE 0x2000000ull
+-static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)EARLY_BLOCK_PA;
+-static unsigned int early_width = 1080u, early_height = 2400u, early_stride = 4320u / 4;
++static volatile uint8_t *early_fb = (volatile uint8_t *)(uintptr_t)EARLY_BLOCK_PA;
++static unsigned int early_width = 1080u, early_height = 2400u, early_stride = 4320u;
++static unsigned int early_bpp = 4u;
+ static uint64_t early_off;
+ #define EARLY_FB early_fb
+ #define EARLY_WIDTH early_width
+@@ -48,12 +49,24 @@
+ static unsigned int early_ring_len, early_screen, early_flushed;
+ 
+ static void
++bergamota_early_put(unsigned int x, unsigned int y, uint32_t color)
++{
++	volatile uint8_t *p = EARLY_FB + (uint64_t)y * EARLY_STRIDE + (uint64_t)x * early_bpp;
++	if (early_bpp == 3) {
++		p[0] = (uint8_t)(color >> 16);
++		p[1] = (uint8_t)(color >> 8);
++		p[2] = (uint8_t)color;
++	} else {
++		*(volatile uint32_t *)p = color;
++	}
++}
++
++static void
+ bergamota_early_clear_row(void)
+ {
+ 	for (unsigned int y = 0; y < EARLY_CELL_H; y++) {
+-		volatile uint32_t *line = EARLY_FB + (early_row * EARLY_CELL_H + y) * EARLY_STRIDE;
+ 		for (unsigned int x = 0; x < EARLY_WIDTH; x++) {
+-			line[x] = 0xff000000u;
++			bergamota_early_put(x, early_row * EARLY_CELL_H + y, 0xff000000u);
+ 		}
+ 	}
+ }
+@@ -80,13 +93,11 @@
+ 	const unsigned char *glyph = iso_font + (unsigned char)c * 16;
+ 	for (unsigned int gy = 0; gy < 16; gy++) {
+ 		for (unsigned int sy = 0; sy < EARLY_SCALE; sy++) {
+-			volatile uint32_t *line = EARLY_FB +
+-			    (early_row * EARLY_CELL_H + gy * EARLY_SCALE + sy) * EARLY_STRIDE +
+-			    early_col * EARLY_CELL_W;
++			unsigned int y = early_row * EARLY_CELL_H + gy * EARLY_SCALE + sy;
+ 			for (unsigned int gx = 0; gx < 8; gx++) {
+ 				uint32_t pixel = (glyph[gy] & (1u << gx)) ? 0xffffffffu : 0xff000000u;
+ 				for (unsigned int sx = 0; sx < EARLY_SCALE; sx++) {
+-					line[gx * EARLY_SCALE + sx] = pixel;
++					bergamota_early_put(early_col * EARLY_CELL_W + gx * EARLY_SCALE + sx, y, pixel);
+ 				}
+ 			}
+ 		}
+@@ -126,7 +137,7 @@
+ 		uint32_t color = 0xff00ff00u | ((stage & 7u) * 32u << 16);
+ 		for (unsigned int y = EARLY_HEIGHT - 32; y < EARLY_HEIGHT; y++) {
+ 			for (unsigned int x = stage * 48; x < (stage + 1) * 48; x++) {
+-				EARLY_FB[y * EARLY_STRIDE + x] = color;
++				bergamota_early_put(x, y, color);
+ 			}
+ 		}
+ 		__asm__ volatile("dsb sy" ::: "memory");
+@@ -200,22 +211,24 @@
+ void
+ bergamota_early_set_video(uint64_t pa, uint64_t width, uint64_t height, uint64_t rowbytes)
+ {
+-	if (pa < EARLY_BLOCK_PA || width == 0 || height <= 32 || rowbytes < width * 4 ||
+-	    pa + height * rowbytes > EARLY_BLOCK_PA + EARLY_BLOCK_SIZE) {
++	unsigned int bpp = width ? (unsigned int)(rowbytes / width) : 0;
++	if (pa < EARLY_BLOCK_PA || width == 0 || height <= 32 || (bpp != 3 && bpp != 4) ||
++	    rowbytes != width * bpp || pa + height * rowbytes > EARLY_BLOCK_PA + EARLY_BLOCK_SIZE) {
+ 		return; /* keep the sweet default */
+ 	}
+ 	early_off = pa - EARLY_BLOCK_PA;
+ 	early_width = (unsigned int)width;
+ 	early_height = (unsigned int)height;
+-	early_stride = (unsigned int)(rowbytes / 4);
+-	early_fb = (volatile uint32_t *)(uintptr_t)pa; /* bootstrap V=P */
++	early_stride = (unsigned int)rowbytes;
++	early_bpp = bpp;
++	early_fb = (volatile uint8_t *)(uintptr_t)pa; /* bootstrap V=P */
+ }
+ 
+ void
+ bergamota_early_relocate(uint64_t base)
+ {
+ 	bergamota_early_mark(8, "leaving bootstrap TTBR0");
+-	early_fb = (volatile uint32_t *)(uintptr_t)(base + early_off);
++	early_fb = (volatile uint8_t *)(uintptr_t)(base + early_off);
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	bergamota_early_mark(9, "kernel framebuffer VA live");
+ }
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -771,17 +771,29 @@
+ #define FBCON_FG        0xffffffffu
+ #define FBCON_BG        0xff000000u
+ 
+-static volatile uint32_t *fbcon_base;
+-static uint32_t fbcon_width, fbcon_height, fbcon_stride;
++static volatile uint8_t *fbcon_base;
++static uint32_t fbcon_width, fbcon_height, fbcon_stride, fbcon_bpp;
+ static uint32_t fbcon_cols, fbcon_rows, fbcon_col, fbcon_row;
+ 
+ static void
++fbcon_put(uint32_t x, uint32_t y, uint32_t color)
++{
++	volatile uint8_t *p = fbcon_base + (uint64_t)y * fbcon_stride + (uint64_t)x * fbcon_bpp;
++	if (fbcon_bpp == 3) {
++		p[0] = (uint8_t)(color >> 16);
++		p[1] = (uint8_t)(color >> 8);
++		p[2] = (uint8_t)color;
++	} else {
++		*(volatile uint32_t *)p = color;
++	}
++}
++
++static void
+ fbcon_clear_row(uint32_t row)
+ {
+ 	for (uint32_t y = row * 16 * FBCON_SCALE; y < (row + 1) * 16 * FBCON_SCALE; y++) {
+-		volatile uint32_t *line = fbcon_base + y * (fbcon_stride / 4);
+ 		for (uint32_t x = 0; x < fbcon_width; x++) {
+-			line[x] = FBCON_BG;
++			fbcon_put(x, y, FBCON_BG);
+ 		}
+ 	}
+ }
+@@ -830,11 +842,11 @@
+ 	uint32_t x0 = fbcon_col * 8 * FBCON_SCALE, y0 = fbcon_row * 16 * FBCON_SCALE;
+ 	for (uint32_t gy = 0; gy < 16; gy++) {
+ 		for (uint32_t sy = 0; sy < FBCON_SCALE; sy++) {
+-			volatile uint32_t *line = fbcon_base + (y0 + gy * FBCON_SCALE + sy) * (fbcon_stride / 4) + x0;
++			uint32_t y = y0 + gy * FBCON_SCALE + sy;
+ 			for (uint32_t gx = 0; gx < 8; gx++) {
+ 				uint32_t px = (glyph[gy] & (1u << gx)) ? FBCON_FG : FBCON_BG;
+ 				for (uint32_t sx = 0; sx < FBCON_SCALE; sx++) {
+-					line[gx * FBCON_SCALE + sx] = px;
++					fbcon_put(x0 + gx * FBCON_SCALE + sx, y, px);
+ 				}
+ 			}
+ 		}
+@@ -885,11 +897,15 @@
+ 	if (SecureDTGetProperty(entry, "stride", (void const **)&val, &size) == kSuccess) {
+ 		fbcon_stride = *val;
+ 	}
+-	if (!fbcon_width || !fbcon_height || fbcon_stride < fbcon_width * 4) {
++	fbcon_bpp = 4;
++	if (SecureDTGetProperty(entry, "bpp", (void const **)&val, &size) == kSuccess && *val == 24) {
++		fbcon_bpp = 3;
++	}
++	if (!fbcon_width || !fbcon_height || fbcon_stride < fbcon_width * fbcon_bpp) {
+ 		return;
+ 	}
+ 	bergamota_early_mark(17, "fbcon config read; mapping");
+-	fbcon_base = (volatile uint32_t *)ml_io_map_wcomb(reg[0], reg[1]);
++	fbcon_base = (volatile uint8_t *)ml_io_map_wcomb(reg[0], reg[1]);
+ 	bergamota_early_mark(18, "fbcon mapping returned");
+ 	if (fbcon_base != NULL) {
+ 		register_serial_functions(&bergamota_fbcon_serial_functions);
+--- a/bsd/dev/bergamota_board.h
++++ b/bsd/dev/bergamota_board.h
+@@ -3,6 +3,7 @@
+  * (tools/mkadt.py --board) names the board; everything else is common.
+  *   xiaomi,sweet      Redmi Note 10 Pro, SM7150 (default)
+  *   xiaomi,beryllium  Poco F1, SDM845
++ *   sony,apollo       Sony Xperia XZ2 Compact (xz2c), SDM845
+  */
+ #ifndef _BERGAMOTA_BOARD_H_
+ #define _BERGAMOTA_BOARD_H_
+@@ -75,5 +76,15 @@
+ 	}
+ 	return cached == 1;
+ }
++
++static inline bool
++bergamota_board_apollo(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		cached = bergamota_board_is("sony,apollo") ? 1 : 0;
++	}
++	return cached == 1;
++}
+ 
+ #endif /* _BERGAMOTA_BOARD_H_ */

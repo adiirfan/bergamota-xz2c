@@ -2,7 +2,7 @@
 """Build the minimal Apple Device Tree that the BERGAMOTA xnu needs to boot.
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
-address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--board sweet|beryllium] [--display-scale 3|2] [--points WxH] [--lowpool BASE:SIZE]
+address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--board sweet|beryllium|apollo] [--display-scale 3|2] [--points WxH] [--lowpool BASE:SIZE]
 """
 import hashlib, os, struct, sys
 
@@ -48,7 +48,7 @@ BOARDS = {
         cpu_compat='qcom,kryo470', big_from=6, freqs=(1804800000, 2304000000)),
     'beryllium': dict(
         # cont_splash_mem@9d400000, simple-framebuffer 1080x2246 (mainline beryllium-common)
-        fb=(0x9d400000, 0x2400000), fb_wh=(1080, 2246),
+        fb=(0x9d400000, 0x2400000), fb_wh=(1080, 2246), fb_bpp=32,
         # 'xiaomi,sweet' stays: BergamotaPlatformExpert matches it
         compat=['xiaomi,beryllium', 'xiaomi,sweet', 'qcom,sdm845'],
         # 0-3 Kryo 385 Silver (A55), 4-7 Gold (A75)
@@ -70,6 +70,19 @@ BOARDS = {
         # /arm-io/bluetooth for bluetoothd/BlueTool (docs/BT_IOS_TRANSPORT.md 3.2). Bergamota has no
         # Bluetooth driver: the node is beryllium only.
         bluetooth=True),
+    'apollo': dict(
+        # Sony Xperia XZ2 Compact (xz2c, SDM845): cont_splash_region@9d400000,
+        # 1080x2160 RGB888 (24 bpp, 3240 bytes per line).
+        fb=(0x9d400000, 0x2400000), fb_wh=(1080, 2160), fb_bpp=24,
+        # 'xiaomi,sweet' stays: BergamotaPlatformExpert matches it; sony,apollo
+        # lets board-specific code identify the XZ2 Compact.
+        compat=['sony,apollo', 'xiaomi,sweet', 'qcom,sdm845'],
+        cpu_compat='qcom,kryo385', big_from=4, freqs=(1766400000, 2803200000),
+        # Live FDT memory: 0x80000000 + 0xfe2c0000 (4 GB). --highmem: the
+        # upper bank 0x100000000..0x17e2c0000 (1.97 GiB) is clean RAM.
+        mem=(0x9f800000, 0x0f800000),
+        highmem=(0x100000000, 0x7e2c0000),
+        bluetooth=False),
 }
 
 BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
@@ -158,15 +171,18 @@ def build(seed=None, qemu=False, highmem=False, board='sweet', display_scale=3, 
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-bergamota.py)."""
     b = BOARDS[board]
     phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
+    if highmem and b.get('highmem'):
+        phys_base, mem_size = b['highmem']
     if board != 'sweet' and not qemu:
         if not highmem:
             phys_base, mem_size = b['mem']
     fb, fb_size = b['fb']
     fb_w, fb_h = b['fb_wh']
+    fb_bpp = b.get('fb_bpp', 32)
     if lowpool is not None:
         lp_base, lp_size = lowpool
-        if board != 'beryllium' or qemu:
-            raise SystemExit('--lowpool: Poco F1 only (--board beryllium, not --qemu)')
+        if board not in ('beryllium', 'apollo') or qemu:
+            raise SystemExit('--lowpool: only for --board beryllium/apollo (not --qemu)')
         if lp_base < LOWPOOL_MIN or lp_base + lp_size > LOWPOOL_MAX or lp_base & 0x3fff or lp_size & 0x3fff:
             raise SystemExit(f'--lowpool {lp_base:#x}:{lp_size:#x}: must be 16K aligned inside {LOWPOOL_MIN:#x}..{LOWPOOL_MAX:#x}')
         if lp_base < phys_base + mem_size and phys_base < lp_base + lp_size:
@@ -296,7 +312,8 @@ def build(seed=None, qemu=False, highmem=False, board='sweet', display_scale=3, 
         ('reg', u64(fb, fb_size)),
         ('width', u32(fb_w)),
         ('height', u32(fb_h)),
-        ('stride', u32(fb_w * 4)),
+        ('stride', u32(fb_w * fb_bpp // 8)),
+        ('bpp', u32(fb_bpp)),
     ])
 
     # bsd/dev/bergamota_ufs.c: the UFS host ABL leaves running (absolute physical reg).

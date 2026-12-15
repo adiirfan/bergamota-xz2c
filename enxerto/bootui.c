@@ -36,7 +36,9 @@
 #define PORTRAIT_X	((FB_W - PORTRAIT_W) / 2)
 #define BAR_TRACK	0xffbccb7aU	/* ink at 14 % over the lime */
 
-#ifdef BOARD_BERYLLIUM
+#if defined(BOARD_XZ2C)
+#define DEVICE_NAME	"XPERIA XZ2 COMPACT"
+#elif defined(BOARD_BERYLLIUM)
 #define DEVICE_NAME	"POCO F1"
 #else
 #define DEVICE_NAME	"REDMI NOTE 10 PRO"
@@ -49,17 +51,16 @@ static unsigned bar_px;		/* filled width so far */
 void bootui_draw_rle(const unsigned int *pal, const unsigned char *p, int w, int h, int x0, int y0)
 {
 	for (int y = 0; y < h; y++) {
-		volatile uint32_t *line = con_fb + (y0 + y) * (FB_STRIDE / 4) + x0;
 		int x = 0;
 		while (x < w) {
 			unsigned c = *p++;
 			if (c & 0x80) {
 				for (unsigned n = (c & 0x7f) + 1; n; n--)
-					line[x++] = pal[*p++];
+					fb_put(x0 + x++, y0 + y, pal[*p++]);
 			} else {
 				uint32_t col = pal[*p++];
 				for (unsigned n = c + 1; n; n--)
-					line[x++] = col;
+					fb_put(x0 + x++, y0 + y, col);
 			}
 		}
 	}
