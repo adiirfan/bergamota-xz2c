@@ -1,0 +1,68 @@
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -274,6 +274,9 @@
+ 	uint32_t      fWidth, fHeight, fRowBytes;
+ 	uint32_t      fPanelStride, fPanelBpp;
+ 	uintptr_t     fPanelVA;         /* 24 bpp panel mapping (0 = direct 32 bpp) */
++	uint64_t      fPanelBytes;
++	IOMemoryDescriptor *fPanelMem;
++	IOMemoryMap  *fPanelMap;
+ 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+ 	/*
+@@ -599,8 +602,13 @@
+ 		return false;
+ 	}
+ 	/* 24 bpp panels (Xperia XZ2 Compact): keep the internal BGRA surface in
+-	 * a scratch region of the splash carve-out and convert it to RGB888. */
++	 * a cacheable scratch region of the splash carve-out and convert it to
++	 * RGB888 into a cacheable panel mapping; clean the panel cache lines to
++	 * the PoC once per frame (write-combined CPU stores were ~500 ms/frame). */
+ 	fPanelVA = 0;
++	fPanelBytes = 0;
++	fPanelMem = NULL;
++	fPanelMap = NULL;
+ 	fRowBytes = fPanelBpp == 3 ? fWidth * 4 : fPanelStride;
+ 	uint32_t accelOn = 1;
+ 	(void)PE_parse_boot_argn("bergamotaaccel", &accelOn, sizeof(accelOn));
+@@ -700,15 +708,21 @@
+ 			return false;
+ 		}
+ 		surfacePhys = scratchPhys;
+-		fPanelVA = ml_io_map_wcomb((vm_offset_t)fPhys, (vm_size_t)panelBytes);
+-		if (fPanelVA == 0) {
++		fPanelMem = IOMemoryDescriptor::withPhysicalAddress(fPhys, (IOByteCount)panelBytes, kIODirectionInOut);
++		if (fPanelMem == NULL || (fPanelMap = fPanelMem->map(kIOMapDefaultCache)) == NULL) {
+ 			IOLog("BERGAMOTA FB: 24 bpp panel map failed\n");
++			OSSafeReleaseNULL(fPanelMem);
+ 			return false;
+ 		}
++		fPanelVA = (uintptr_t)fPanelMap->getVirtualAddress();
++		fPanelBytes = panelBytes;
+ 		IOLog("BERGAMOTA FB: 24 bpp RGB888 panel %ux%u stride %u, BGRA scratch at 0x%llx\n",
+ 		    fWidth, fHeight, fPanelStride, scratchPhys);
+ 	}
+ 	fSurface = bergamota_surface_create_physical(surfacePhys, fWidth, fHeight, fRowBytes, BERGAMOTA_FB_FORMAT_BGRA);
++	if (fSurface != NULL && fPanelBpp == 3) {
++		fSurface->mapCache = kIOMapDefaultCache;
++	}
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+@@ -3565,7 +3579,6 @@
+ 	 * 3240): byte-at-a-time stores to the old uncached mapping took 4 seconds per
+ 	 * frame, which stalled the display work loop after a few frames.
+ 	 */
+-	__asm__ volatile("dsb sy" ::: "memory");
+ 	const uint32_t *src = (const uint32_t *)fPixels;
+ 	const uint32_t sw = fRowBytes / 4;
+ 	if ((fWidth & 3u) == 0 && (fPanelStride & 3u) == 0) {
+@@ -3601,7 +3614,7 @@
+ 			}
+ 		}
+ 	}
+-	__asm__ volatile("dsb sy" ::: "memory");
++	bergamota_dma_sync_va((const void *)fPanelVA, (size_t)fPanelBytes);
+ }
+ 
+ void
