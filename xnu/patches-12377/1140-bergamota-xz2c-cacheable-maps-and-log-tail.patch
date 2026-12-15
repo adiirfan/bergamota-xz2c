@@ -1,0 +1,40 @@
+--- a/iokit/Kernel/arm/BergamotaSurface.cpp
++++ b/iokit/Kernel/arm/BergamotaSurface.cpp
+@@ -393,7 +393,9 @@
+ 	}
+ 	IOLockLock(bergamota_surface_lock);
+ 	if (kernelMap == NULL && memory != NULL) {
+-		kernelMap = memory->map(pooled ? mapCache : (wrapped ? kIOMapDefaultCache : kIOMapWriteCombineCache));
++		/* Respect mapCache for physical surfaces too: the XZ2 Compact's 24 bpp
++		 * panel and BGRA scratch need a cacheable mapping, not write-combined. */
++		kernelMap = memory->map(mapCache);
+ 	}
+ 	IOLockUnlock(bergamota_surface_lock);
+ 	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() + wrapDelta : 0;
+--- a/bsd/dev/bergamota_ufs.c
++++ b/bsd/dev/bergamota_ufs.c
+@@ -1290,6 +1290,24 @@
+ SYSCTL_STRING(_kern, OID_AUTO, bergamota_log_prev, CTLFLAG_RD | CTLFLAG_LOCKED, bergamota_log_prev, 0,
+     "last console bytes of the previous boot (patch 1020)");
+ 
++/* The tail of this boot's console ring (64 KiB), for remote debugging over SSH. */
++#define BERGAMOTA_LOG_TAIL 65536u
++static char bergamota_log_tail[BERGAMOTA_LOG_TAIL + 1];
++static int
++bergamota_log_tail_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	uint64_t total = os_atomic_load(&bergamota_log_total, relaxed);
++	uint64_t pos = total > BERGAMOTA_LOG_TAIL ? total - BERGAMOTA_LOG_TAIL : 0;
++	uint32_t n = bergamota_log_copy(&pos, bergamota_log_tail, BERGAMOTA_LOG_TAIL);
++	bergamota_log_tail[n] = 0;
++	return SYSCTL_OUT(req, bergamota_log_tail, n + 1);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_log_tail,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, bergamota_log_tail_sysctl, "A",
++    "tail of this boot's console log ring (64 KiB)");
++
+ static void
+ bergamota_log_read_prev(void)
+ {
