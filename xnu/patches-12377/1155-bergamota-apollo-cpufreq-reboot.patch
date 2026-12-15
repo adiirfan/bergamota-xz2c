@@ -1,0 +1,60 @@
+--- a/bsd/dev/bergamota_cpufreq.c
++++ b/bsd/dev/bergamota_cpufreq.c
+@@ -644,7 +644,7 @@
+ 	char arg[16] = "gov";
+ 	thread_t thread;
+ 
+-	if (!bergamota_board_beryllium() || cf_started) {
++	if ((!bergamota_board_beryllium() && !bergamota_board_apollo()) || cf_started) {
+ 		return;
+ 	}
+ 	cf_started = true;
+--- a/bsd/dev/bergamota_reboot.c
++++ b/bsd/dev/bergamota_reboot.c
+@@ -262,7 +262,7 @@
+ {
+ 	char arg[16] = "";
+ 
+-	if (sr_ready || !bergamota_board_beryllium()) {
++	if (sr_ready || (!bergamota_board_beryllium() && !bergamota_board_apollo())) {
+ 		return;
+ 	}
+ 	if (PE_parse_boot_argn("bergamotareboot", arg, sizeof(arg))) {
+@@ -390,7 +390,7 @@
+ int
+ bergamota_reboot_poweroff(void)
+ {
+-	if (!bergamota_board_beryllium()) {
++	if (!bergamota_board_beryllium() && !bergamota_board_apollo()) {
+ 		return -1;
+ 	}
+ 	printf("BERGAMOTA REBOOT: powering off (PSCI SYSTEM_OFF)\n");
+--- a/bsd/dev/bergamota_spmi.c
++++ b/bsd/dev/bergamota_spmi.c
+@@ -160,8 +160,9 @@
+ 		    (sid == 3 && (peripheral == 0xd8 || peripheral == 0xd9)) ||
+ 		    (sid == 0 && (peripheral == 0x08 || peripheral == 0x60 || peripheral == 0x61));  /* 0x60/0x61: PM8998 RTC, alarm (bergamota_rtc_*) */
+ 	} else {
+-		allowed = sid == 0 && (peripheral == 0x10 || peripheral == 0x11 ||
+-		    peripheral == 0x12 || peripheral == 0x13 || peripheral == 0x48);
++		allowed = (sid == 0 && (peripheral == 0x10 || peripheral == 0x11 ||
++		    peripheral == 0x12 || peripheral == 0x13 || peripheral == 0x48)) ||
++		    (bergamota_board_apollo() && sid == 0 && peripheral == 0x08);   /* PM8998 PON spare (reboot reason) */
+ 	}
+ 	if (!sp_ready || !out || addr > 0xffffu || !allowed) {
+ 		return -1;
+@@ -227,7 +228,13 @@
+ static bool
+ sp_write_allowed(unsigned sid, unsigned addr, unsigned len)
+ {
+-	if (!bergamota_board_beryllium() || len < 1 || len > 2) {
++	if (len < 1 || len > 2) {
++		return false;
++	}
++	if (bergamota_board_apollo()) {
++		return sid == 0 && addr == 0x088fu && len == 1;     /* PM8998 PON reboot reason only */
++	}
++	if (!bergamota_board_beryllium()) {
+ 		return false;
+ 	}
+ 	if (sid == 2) {

@@ -1,0 +1,62 @@
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -141,6 +141,9 @@
+ static void bergamota_hold_release(BergamotaSurface **set);
+ static uint32_t get32(const uint8_t *p, uint32_t off);
+ static uint64_t bergamota_abs_us(uint64_t abs);
++static uint64_t bergamota_fb_dloop_abs, bergamota_fb_dsync_abs;
++static uint32_t bergamota_fb_direct_n, bergamota_fb_fast_n;
++static bool bergamota_fb_panel_wc;       /* bergamotafb_panelwc=1: panel mapped write-combined, skip cache clean */
+ 
+ #if defined(BERGAMOTA)
+ #include <IOKit/IOService.h>
+@@ -713,7 +716,12 @@
+ 		}
+ 		surfacePhys = scratchPhys;
+ 		fPanelMem = IOMemoryDescriptor::withPhysicalAddress(fPhys, (IOByteCount)panelBytes, kIODirectionInOut);
+-		if (fPanelMem == NULL || (fPanelMap = fPanelMem->map(kIOMapCopybackCache)) == NULL) {
++		int pwc = 0;
++		if (PE_parse_boot_argn("bergamotafb_panelwc", &pwc, sizeof(pwc)) && pwc) {
++			bergamota_fb_panel_wc = true;
++		}
++		if (fPanelMem == NULL || (fPanelMap = fPanelMem->map(bergamota_fb_panel_wc ?
++		    kIOMapWriteCombineCache : kIOMapCopybackCache)) == NULL) {
+ 			IOLog("BERGAMOTA FB: 24 bpp panel map failed\n");
+ 			OSSafeReleaseNULL(fPanelMem);
+ 			return false;
+@@ -1365,9 +1373,6 @@
+ /* x100 fixed point for rates and averages: no floating point in the kernel. */
+ #define SW_F2(v) (unsigned)((v) / 100), (unsigned)((v) % 100)
+ 
+-static uint64_t bergamota_fb_dloop_abs, bergamota_fb_dsync_abs;
+-static uint32_t bergamota_fb_direct_n, bergamota_fb_fast_n;
+-
+ static uint64_t
+ bergamota_abs_us(uint64_t abs)
+ {
+@@ -3690,7 +3695,11 @@
+ 				}
+ 			}
+ 			uint64_t t1 = mach_absolute_time();
+-			bergamota_dma_clean_va((const void *)fPanelVA, (size_t)fPanelBytes);
++			if (bergamota_fb_panel_wc) {
++				__asm__ volatile ("dsb sy" ::: "memory");
++			} else {
++				bergamota_dma_clean_va((const void *)fPanelVA, (size_t)fPanelBytes);
++			}
+ 			uint64_t t2 = mach_absolute_time();
+ 			bergamota_fb_dloop_abs += (t1 - t0);
+ 			bergamota_fb_dsync_abs += (t2 - t1);
+@@ -3736,7 +3745,11 @@
+ 				db += 3;
+ 			}
+ 		}
+-		bergamota_dma_clean_va((const void *)fPanelVA, (size_t)fPanelBytes);
++		if (bergamota_fb_panel_wc) {
++			__asm__ volatile ("dsb sy" ::: "memory");
++		} else {
++			bergamota_dma_clean_va((const void *)fPanelVA, (size_t)fPanelBytes);
++		}
+ 		bergamota_fb_direct_n++;
+ 		ok = true;
+ 	}

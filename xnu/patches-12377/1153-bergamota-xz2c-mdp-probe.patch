@@ -1,0 +1,15 @@
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -752,6 +752,12 @@
+ 			IOLog("BERGAMOTA FB: bergamotafb_hud=%d: performance HUD %s (sysctl kern.bergamota_fb_hud)\n", hud, hud ? "on" : "off");
+ 		}
+ 	}
++	if (bergamota_board_apollo()) {
++		int probe = 0;
++		if (PE_parse_boot_argn("bergamotafb_probe", &probe, sizeof(probe)) && probe) {
++			mdpProbe();     /* read-only diagnostic: which pipe scans the boot framebuffer */
++		}
++	}
+ 	if (bergamota_board_beryllium()) {
+ 		mdpProbe();
+ 		int flip = 0;

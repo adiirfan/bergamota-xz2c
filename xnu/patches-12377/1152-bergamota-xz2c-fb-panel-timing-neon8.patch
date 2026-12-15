@@ -1,0 +1,151 @@
+--- a/bsd/dev/bergamota_board.h
++++ b/bsd/dev/bergamota_board.h
+@@ -39,6 +39,28 @@
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ }
+ 
++/* Clean CPU writes to the point of coherency without invalidating them (device reads only;
++ * keeps the cache lines valid so the next frame's writes do not refetch from DRAM). */
++static inline void
++bergamota_dma_clean_va(const void *va, size_t len)
++{
++	uint64_t ctr;
++	__asm__ volatile ("mrs %0, ctr_el0" : "=r"(ctr));
++	uintptr_t line = (uintptr_t)4 << ((ctr >> 16) & 0xf);
++	uintptr_t p = (uintptr_t)va & ~(line - 1);
++	uintptr_t end = (uintptr_t)va + len;
++
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (; p + 3 * line < end; p += 4 * line) {
++		__asm__ volatile ("dc cvac, %0\n dc cvac, %1\n dc cvac, %2\n dc cvac, %3"
++		    :: "r"(p), "r"(p + line), "r"(p + 2 * line), "r"(p + 3 * line) : "memory");
++	}
++	for (; p < end; p += line) {
++		__asm__ volatile ("dc cvac, %0" :: "r"(p) : "memory");
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
+ static inline bool
+ bergamota_board_is(const char *want)
+ {
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -1359,6 +1359,9 @@
+ /* x100 fixed point for rates and averages: no floating point in the kernel. */
+ #define SW_F2(v) (unsigned)((v) / 100), (unsigned)((v) % 100)
+ 
++static uint64_t bergamota_fb_dloop_abs, bergamota_fb_dsync_abs;
++static uint32_t bergamota_fb_direct_n, bergamota_fb_fast_n;
++
+ static uint64_t
+ bergamota_abs_us(uint64_t abs)
+ {
+@@ -1416,7 +1419,8 @@
+ 	    "bergamota_fb v1 mode=%s hz=%u flushticks=%u hw=%d flip=%d smmu=%s clean=%s up_s=%llu win_ms=%llu "
+ 	    "swaps=%llu swaps_s=%u.%02u coalesced=%llu coalesced_s=%u.%02u "
+ 	    "zc_frames=%llu zc_s=%u.%02u copy_frames=%llu copy_s=%u.%02u scan_replaced=%llu scan_replaced_s=%u.%02u "
+-	    "copy_us=%u.%02u copy_us_max=%llu zc_us=%u.%02u zc_us_max=%llu clean_us=%u.%02u cleans=%llu clean_skips=%llu "
++	    "copy_us=%u.%02u copy_us_max=%llu dloop_us=%u.%02u dsync_us=%u.%02u dfast=%u/%u "
++	    "zc_us=%u.%02u zc_us_max=%llu clean_us=%u.%02u cleans=%llu clean_skips=%llu "
+ 	    "latch_waits=%llu latch_wait_us=%u.%02u latch_timeouts=%llu vsync_s=%u.%02u "
+ 	    "pool_used=%u pool_total=%u pool_surfaces=%llu pool_fallbacks=%llu "
+ 	    "swapsync=%d swap_waits=%llu swap_wait_us=%u.%02u swap_wait_timeouts=%llu replace_waits=%llu replace_timeouts=%llu "
+@@ -1427,7 +1431,11 @@
+ 	    bergamota_abs_us(now) / 1000000, winUS / 1000,
+ 	    swaps, SW_F2(PER_S(dSwaps)), coalesced, SW_F2(PER_S(dCoal)),
+ 	    c.zc, SW_F2(PER_S(dZc)), c.copy, SW_F2(PER_S(dCopy)), c.scanReplaced, SW_F2(PER_S(dRepl)),
+-	    SW_F2(copyAvg), bergamota_abs_us(c.copyMaxAbs), SW_F2(zcAvg), bergamota_abs_us(c.zcMaxAbs), SW_F2(clAvg), c.cleans, c.cleanSkips,
++	    SW_F2(copyAvg), bergamota_abs_us(c.copyMaxAbs),
++	    SW_F2(bergamota_fb_direct_n ? bergamota_abs_us(bergamota_fb_dloop_abs) * 100 / bergamota_fb_direct_n : 0),
++	    SW_F2(bergamota_fb_direct_n ? bergamota_abs_us(bergamota_fb_dsync_abs) * 100 / bergamota_fb_direct_n : 0),
++	    (unsigned)bergamota_fb_fast_n, (unsigned)bergamota_fb_direct_n,
++	    SW_F2(zcAvg), bergamota_abs_us(c.zcMaxAbs), SW_F2(clAvg), c.cleans, c.cleanSkips,
+ 	    c.latchWaits, SW_F2(lwAvg), c.latchTimeouts, SW_F2(PER_S(dTicks)),
+ 	    used, total, pallocs, pfails,
+ 	    fSwapSync ? 1 : 0, c.swapWaits, SW_F2(swAvg), c.swapWaitTimeouts, c.replaceWaits, c.replaceTimeouts,
+@@ -3612,19 +3620,28 @@
+ 		 * source row with one tbl instruction and emit 4 BGR888 pixels per iteration. */
+ 		if (fWidth == 1080 && fLogicalW == 828 && fHeight == 2160 && w == 828 && h == 1792 &&
+ 		    fScale == 2 && fPanelStride == 3240) {
+-			uint8_t xtab[15][16] __attribute__((aligned(16)));
++			uint64_t t0 = mach_absolute_time();
++			/* 30 output pixels = 23 source pixels; 15 phases of 8 output pixels cover the period.
++			 * Each phase has two index vectors (4 output pixels each) against one 32-byte window. */
++			uint8_t xtab[15][2][16] __attribute__((aligned(16)));
+ 			for (uint32_t g = 0; g < 15; g++) {
+-				uint32_t x = g * 4;
++				uint32_t x = g * 8;
+ 				uint32_t b0 = (uint32_t)((uint64_t)x * 828 / 1080);
+ 				for (uint32_t j = 0; j < 4; j++) {
+ 					uint32_t lj = (uint32_t)((uint64_t)(x + j) * 828 / 1080);
+ 					uint32_t rel = (lj - b0) * 4;
+-					xtab[g][j * 3 + 0] = (uint8_t)(rel + 0);
+-					xtab[g][j * 3 + 1] = (uint8_t)(rel + 1);
+-					xtab[g][j * 3 + 2] = (uint8_t)(rel + 2);
++					xtab[g][0][j * 3 + 0] = (uint8_t)(rel + 0);
++					xtab[g][0][j * 3 + 1] = (uint8_t)(rel + 1);
++					xtab[g][0][j * 3 + 2] = (uint8_t)(rel + 2);
++					uint32_t lj1 = (uint32_t)((uint64_t)(x + 4 + j) * 828 / 1080);
++					uint32_t rel1 = (lj1 - b0) * 4;
++					xtab[g][1][j * 3 + 0] = (uint8_t)(rel1 + 0);
++					xtab[g][1][j * 3 + 1] = (uint8_t)(rel1 + 1);
++					xtab[g][1][j * 3 + 2] = (uint8_t)(rel1 + 2);
+ 				}
+ 				for (uint32_t j = 12; j < 16; j++) {
+-					xtab[g][j] = 0;
++					xtab[g][0][j] = 0;
++					xtab[g][1][j] = 0;
+ 				}
+ 			}
+ 			int32_t last_ly = -1;
+@@ -3640,17 +3657,20 @@
+ 				last_drow = drow;
+ 				const uint8_t *srow = base + (uint64_t)ly * stride;
+ 				uint32_t px = 0, phase = 0;
+-				for (; px + 4 <= 1080; px += 4) {
++				for (; px + 8 <= 1080; px += 8) {
+ 					uint32_t lx = fXMap[px];
+-					if (lx + 8 > 828 || px + 4 >= 1080) {
++					if (lx + 8 > 828 || px + 8 >= 1080) {
+ 						break;
+ 					}
+ 					const uint8_t *sp = srow + (uint64_t)lx * 4;
+ 					uint8x16_t a = vld1q_u8(sp);
+ 					uint8x16_t b = vld1q_u8(sp + 16);
+ 					uint8x16x2_t t = { a, b };
+-					uint8x16_t r = vqtbl2q_u8(t, vld1q_u8(&xtab[phase][0]));
+-					vst1q_u8(drow + (uint64_t)px * 3, r);
++					uint8x16_t r0 = vqtbl2q_u8(t, vld1q_u8(&xtab[phase][0][0]));
++					uint8x16_t r1 = vqtbl2q_u8(t, vld1q_u8(&xtab[phase][1][0]));
++					uint8_t *dp = drow + (uint64_t)px * 3;
++					vst1q_u8(dp, r0);
++					vst1q_u8(dp + 12, r1);
+ 					if (++phase == 15) {
+ 						phase = 0;
+ 					}
+@@ -3663,7 +3683,13 @@
+ 					d[2] = (uint8_t)(c >> 16);
+ 				}
+ 			}
+-			bergamota_dma_sync_va((const void *)fPanelVA, (size_t)fPanelBytes);
++			uint64_t t1 = mach_absolute_time();
++			bergamota_dma_clean_va((const void *)fPanelVA, (size_t)fPanelBytes);
++			uint64_t t2 = mach_absolute_time();
++			bergamota_fb_dloop_abs += (t1 - t0);
++			bergamota_fb_dsync_abs += (t2 - t1);
++			bergamota_fb_direct_n++;
++			bergamota_fb_fast_n++;
+ 			ok = true;
+ 			s->release();
+ 			return ok;
+@@ -3704,7 +3730,8 @@
+ 				db += 3;
+ 			}
+ 		}
+-		bergamota_dma_sync_va((const void *)fPanelVA, (size_t)fPanelBytes);
++		bergamota_dma_clean_va((const void *)fPanelVA, (size_t)fPanelBytes);
++		bergamota_fb_direct_n++;
+ 		ok = true;
+ 	}
+ 	s->release();
