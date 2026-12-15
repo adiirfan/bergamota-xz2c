@@ -1,0 +1,23 @@
+--- a/iokit/Kernel/arm/BergamotaSurface.cpp
++++ b/iokit/Kernel/arm/BergamotaSurface.cpp
+@@ -682,6 +682,20 @@
+ 	s->elementWidth = (uint8_t)bergamota_dict_u32(props, "IOSurfaceElementWidth", 1);
+ 	s->elementHeight = (uint8_t)bergamota_dict_u32(props, "IOSurfaceElementHeight", 1);
+ 	s->pixelFormat = bergamota_dict_u32(props, "IOSurfacePixelFormat", 0);
++	/*
++	 * iOS 26 CoreAnimation creates kCVPixelFormatType_Lossless_32BGRA
++	 * (0x26424741) backing stores for app transitions/home. The software
++	 * renderer asserts in ogl-context.cpp push_surface() when it sees that
++	 * format from a non-Metal surface implementation. Present the same
++	 * 4-byte-per-pixel data as plain 32BGRA so CA takes its regular CPU path.
++	 */
++	if (s->pixelFormat == 0x26424741u) {
++		static uint32_t lossless_logged;
++		if (lossless_logged++ < 8) {
++			IOLog("BERGAMOTA SURF: mapping Lossless_32BGRA to BGRA\n");
++		}
++		s->pixelFormat = 0x42475241u;
++	}
+ 	s->cacheMode = bergamota_dict_u32(props, "IOSurfaceCacheMode", 0);
+ 	s->offset = bergamota_dict_u32(props, "IOSurfaceOffset", 0);
+ 	if (s->width > BERGAMOTA_SURFACE_MAX_DIM || s->height > BERGAMOTA_SURFACE_MAX_DIM ||
