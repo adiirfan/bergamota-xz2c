@@ -1,0 +1,11 @@
+--- a/iokit/Kernel/arm/BergamotaSurface.cpp
++++ b/iokit/Kernel/arm/BergamotaSurface.cpp
+@@ -564,7 +564,7 @@
+ 	static uint32_t told, full_told;
+ 
+ 	if (!bergamota_lowpool.ready || s->pixelFormat != BERGAMOTA_FORMAT_BGRA || s->bytesPerElement != 4 ||
+-	    s->elementWidth != 1 || s->elementHeight != 1 || s->planeCount != 0 ||
++	    s->elementWidth != 1 || s->elementHeight != 1 || s->planeCount > 1 ||
+ 	    s->width < bergamota_lowpool.minW || s->height < bergamota_lowpool.minH ||
+ 	    (s->bytesPerRow & 63) != 0 || s->bytesPerRow > 0xffff || (s->offset & 63) != 0) {
+ 		return false;
