@@ -1,0 +1,67 @@
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -662,7 +662,7 @@
+ 	}
+ 	int hwReq = 0;
+ 	int directReq = 0;
+-	if (bergamota_board_beryllium()) {
++	if (bergamota_board_beryllium() || bergamota_board_apollo()) {
+ 		PE_parse_boot_argn("bergamotafb_hw", &hwReq, sizeof(hwReq));
+ 		PE_parse_boot_argn("bergamotafb_direct", &directReq, sizeof(directReq));
+ 		if (directReq) {
+@@ -760,13 +760,7 @@
+ 			IOLog("BERGAMOTA FB: bergamotafb_hud=%d: performance HUD %s (sysctl kern.bergamota_fb_hud)\n", hud, hud ? "on" : "off");
+ 		}
+ 	}
+-	if (bergamota_board_apollo()) {
+-		int probe = 0;
+-		if (PE_parse_boot_argn("bergamotafb_probe", &probe, sizeof(probe)) && probe) {
+-			mdpProbe();     /* read-only diagnostic: which pipe scans the boot framebuffer */
+-		}
+-	}
+-	if (bergamota_board_beryllium()) {
++	if (bergamota_board_beryllium() || bergamota_board_apollo()) {
+ 		mdpProbe();
+ 		int flip = 0;
+ 		PE_parse_boot_argn("bergamotafb_flip", &flip, sizeof(flip));
+@@ -1884,7 +1878,16 @@
+ 	uint32_t dst = (fHwDstH << 16) | fHwDstW;
+ 	uint32_t stepx = (uint32_t)(((uint64_t)fLogicalW << 21) / fHwDstW) & 0xffffffu;
+ 	uint32_t stepy = (uint32_t)(((uint64_t)fLogicalH << 21) / fHwDstH) & 0xffffffu;
++	uint32_t fmt0 = mdp_rd(p, SSPP_SRC_FORMAT), unp0 = mdp_rd(p, SSPP_SRC_UNPACK);
++	if (bergamota_board_apollo()) {
++		/* Apple BGRA surfaces are ARGB8888 in DPU terms (memory bytes B,G,R,A). */
++		mdp_wr(p, SSPP_SRC_UNPACK, 0x03020001u);
++		mdp_wr(p, SSPP_SRC_FORMAT, 0x000237ffu);
++	}
+ 	bool alpha = (mdp_rd(p, SSPP_SRC_FORMAT) >> 8) & 1;     /* ALPHA_ENABLE of ABL's format */
++	if (bergamota_board_apollo()) {
++		IOLog("BERGAMOTA FB: apollo source format 0x%x unpack 0x%x -> 0x237ff/0x03020001 (ARGB8888)\n", fmt0, unp0);
++	}
+ 
+ 	mdp_wr(p, SSPP_SRC_SIZE, src);
+ 	mdp_wr(p, SSPP_SRC_IMG_SIZE, src);
+@@ -1975,9 +1978,14 @@
+ AppleCLCD::flipSetup(void)
+ {
+ 	const uint64_t region_end = (uint64_t)fPhys + 0x2400000u;
+-	uint64_t panel = (uint64_t)fRowBytes * fHeight;
++	uint64_t panel = (uint64_t)fPanelStride * fHeight;
+ 	uint64_t bytes = fHw ? (uint64_t)fHwStride * fLogicalH : panel;
+ 	uint64_t first = (panel + 0xfffffu) & ~0xfffffull;
++	if (fPanelBpp == 3) {
++		/* skip the 24bpp BGRA scratch mapping right after the panel buffer */
++		uint64_t scratch = (uint64_t)fRowBytes * fHeight;
++		first = (first + scratch + 0xfffffu) & ~0xfffffull;
++	}
+ 	uint64_t slot = ((bytes > panel ? bytes : panel) + 0xfffffu) & ~0xfffffull;
+ 	fBufPA[0] = fPhys;
+ 	fBufVA[0] = fPixels;
+@@ -2019,6 +2027,7 @@
+ 			SSPP_SRC_SIZE, SSPP_SRC_IMG_SIZE, SSPP_SRC_XY, SSPP_OUT_SIZE, SSPP_OUT_XY,
+ 			SSPP_PE_C0_LR, SSPP_PE_C0_TB, SSPP_PE_C0_REQ, SSPP_PE_C12_LR, SSPP_PE_C12_TB,
+ 			SSPP_PE_C12_REQ, SSPP_PE_C3_LR, SSPP_PE_C3_TB, SSPP_PE_C3_REQ,
++			SSPP_SRC_FORMAT, SSPP_SRC_UNPACK,
+ 			QSEED3_BASE + QSEED3_OP_MODE, QSEED3_BASE + QSEED3_PHASE_INIT,
+ 			QSEED3_BASE + QSEED3_PHASE_STEP_Y_H, QSEED3_BASE + QSEED3_PHASE_STEP_Y_V,
+ 			QSEED3_BASE + QSEED3_PHASE_STEP_UV_H, QSEED3_BASE + QSEED3_PHASE_STEP_UV_V,
