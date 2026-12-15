@@ -1,0 +1,322 @@
+--- a/bsd/dev/bergamota_touch.c
++++ b/bsd/dev/bergamota_touch.c
+@@ -1113,9 +1113,12 @@
+ 	return false;
+ }
+ 
+-static uint8_t ap_f01_q, ap_f01_c, ap_f01_d;
++static uint8_t ap_f01_q, ap_f01_cmd, ap_f01_c, ap_f01_d;
+ static uint8_t ap_f12_q, ap_f12_c, ap_f12_d;
+-static uint8_t ap_doff[64], ap_coff[64];
++#define AP_F12_REGS 32
++static uint16_t ap_coff[AP_F12_REGS], ap_csize[AP_F12_REGS];
++static uint16_t ap_doff[AP_F12_REGS], ap_dsize[AP_F12_REGS];
++static uint8_t ap_cnsub[AP_F12_REGS], ap_dnsub[AP_F12_REGS];
+ static uint8_t ap_finger_bytes = 8, ap_max_fingers = 10;
+ static int ap_xraw = 1080, ap_yraw = 2160;
+ 
+@@ -1136,43 +1139,98 @@
+ 	return touch_msg(AP_TS_ADDR, tx, sizeof(tx), NULL, 0, false);
+ }
+ 
++/* RMI4 F12 register descriptor: presence packet register and structure packet
++ * register share one address each, so the structure starts at addr + 2. */
+ static int
+-ap_query_offsets(uint8_t qid, uint8_t *off, unsigned n)
++ap_desc_read(uint8_t addr, uint16_t *off, uint16_t *size, uint8_t *nsub)
+ {
+-	uint8_t sp = 0, b[3 + 32];
+-	if (ap_rmi_read(qid, &sp, 1) != 0 || sp == 0 || sp > 32) {
+-		return -1;
++	uint8_t hdr = 0, pb[32], sb[96];
++	unsigned i;
++	for (i = 0; i < AP_F12_REGS; ++i) {
++		off[i] = 0xffff;
++		size[i] = 0;
++		nsub[i] = 0;
+ 	}
+-	uint8_t ind = 0;
+-	if (ap_rmi_read((uint8_t)(qid + 1), &ind, 1) != 0) {
++	if (ap_rmi_read(addr, &hdr, 1) != 0 || hdr < 1 || hdr > sizeof(pb)) {
++		printf("BERGAMOTA TOUCH: F12 desc hdr=%#x failed irq=%#x\n", hdr, st.irq_status);
+ 		return -1;
+ 	}
+-	unsigned sbytes = ind == 0 ? 3u : 1u;
+-	if (ap_rmi_read((uint8_t)(qid + 1), b, sbytes + sp) != 0) {
++	if (ap_rmi_read((uint8_t)(addr + 1), pb, hdr) != 0) {
++		printf("BERGAMOTA TOUCH: F12 desc presence read failed hdr=%u\n", hdr);
+ 		return -1;
+ 	}
+-	for (unsigned i = 0; i < n; ++i) {
+-		off[i] = 0xff;
++	unsigned pstart, ssize;
++	if (pb[0] == 0) {
++		if (hdr < 3) {
++			return -1;
++		}
++		ssize = pb[1] | ((unsigned)pb[2] << 8);
++		pstart = 3;
++	} else {
++		ssize = pb[0];
++		pstart = 1;
++	}
++	unsigned maxs = ssize > sizeof(sb) ? sizeof(sb) : ssize;
++	if (maxs == 0 || ap_rmi_read((uint8_t)(addr + 2), sb, maxs) != 0) {
++		printf("BERGAMOTA TOUCH: F12 desc struct read failed size=%u\n", ssize);
++		return -1;
+ 	}
+-	unsigned offset = 0;
+-	for (unsigned i = 0; i < sp; ++i) {
+-		uint8_t d = b[i + sbytes];
+-		for (unsigned bit = 0; bit < 8; ++bit) {
+-			unsigned idx = i * 8u + bit;
+-			uint8_t v = (d & (1u << bit)) ? (uint8_t)offset++ : 0xffu;
+-			if (idx < n) {
+-				off[idx] = v;
++	unsigned reg = 0, so = 0, poff = 0, np = 0;
++	for (i = pstart; i < hdr; ++i) {
++		for (unsigned b = 0; b < 8; ++b, ++reg) {
++			if (!(pb[i] & (1u << b))) {
++				continue;
++			}
++			np++;
++			if (so >= maxs || reg >= AP_F12_REGS) {
++				continue;
+ 			}
++			unsigned rsize = sb[so++];
++			if (rsize == 0) {
++				if (so + 2 > maxs) {
++					break;
++				}
++				rsize = sb[so] | ((unsigned)sb[so + 1] << 8);
++				so += 2;
++				if (rsize == 0) {
++					if (so + 4 > maxs) {
++						break;
++					}
++					rsize = sb[so] | ((unsigned)sb[so + 1] << 8) |
++					    ((unsigned)sb[so + 2] << 16) | ((unsigned)sb[so + 3] << 24);
++					so += 4;
++				}
++			}
++			unsigned nsp = 0;
++			uint8_t cont;
++			do {
++				if (so >= maxs) {
++					break;
++				}
++				uint8_t v = sb[so++];
++				for (unsigned j = 0; j < 7; ++j) {
++					if (v & (1u << j)) {
++						nsp++;
++					}
++				}
++				cont = v & 0x80u;
++			} while (cont);
++			off[reg] = (uint16_t)poff;
++			size[reg] = (uint16_t)rsize;
++			nsub[reg] = (uint8_t)nsp;
++			poff += rsize;
+ 		}
+ 	}
+-	return 0;
++	printf("BERGAMOTA TOUCH: F12 desc %#x hdr=%u ssize=%u regs=%u end=%u off1=%u size1=%u\n",
++	    addr, hdr, ssize, np, poff, off[1], size[1]);
++	return poff ? 0 : -1;
+ }
+ 
+ static bool
+ ap_pdt(void)
+ {
+ 	uint8_t buf[6];
+-	ap_f01_q = ap_f01_c = ap_f01_d = 0;
++	ap_f01_q = ap_f01_cmd = ap_f01_c = ap_f01_d = 0;
+ 	ap_f12_q = ap_f12_c = ap_f12_d = 0;
+ 	for (int a = 0x00e9; a > 6; a -= 6) {
+ 		if (ap_rmi_read((uint8_t)a, buf, sizeof(buf)) != 0) {
+@@ -1183,7 +1241,7 @@
+ 			break;
+ 		}
+ 		if (buf[5] == 0x01) {
+-			ap_f01_q = buf[0]; ap_f01_c = buf[1]; ap_f01_d = buf[3];
++			ap_f01_q = buf[0]; ap_f01_cmd = buf[1]; ap_f01_c = buf[2]; ap_f01_d = buf[3];
+ 		} else if (buf[5] == 0x12) {
+ 			ap_f12_q = buf[0]; ap_f12_c = buf[2]; ap_f12_d = buf[3];
+ 		}
+@@ -1195,8 +1253,13 @@
+ ap_f01_init(void)
+ {
+ 	uint8_t id[11] = {0};
+-	if (ap_rmi_write(ap_f01_c, 0x01) == 0) {
+-		touch_wait(120);
++	if (ap_f01_cmd) {
++		uint8_t tx[2] = { ap_f01_cmd, 0x01 };
++		int err = touch_msg(AP_TS_ADDR, tx, sizeof(tx), NULL, 0, false);
++		printf("BERGAMOTA TOUCH: F01 reset cmd reg=%#x err=%d\n", ap_f01_cmd, err);
++		if (!err) {
++			touch_wait(250);
++		}
+ 	}
+ 	if (ap_rmi_read((uint8_t)(ap_f01_q + 0x0bu), id, 10) == 0) {
+ 		char p[11];
+@@ -1206,76 +1269,119 @@
+ 		p[10] = 0;
+ 		printf("BERGAMOTA TOUCH: RMI product id \"%s\"\n", p);
+ 	}
+-	if (ap_rmi_write(ap_f01_c, 0x84) != 0) {
+-		printf("BERGAMOTA TOUCH: F01 ctrl0 write failed irq=%#x\n", st.irq_status);
+-		return false;
++	uint8_t old = 0;
++	int rerr = ap_rmi_read(ap_f01_c, &old, 1);
++	uint8_t ctrl = (uint8_t)((old & ~0x03u) | 0x80u | 0x04u);
++	if (rerr == 0) {
++		int werr = ap_rmi_write(ap_f01_c, ctrl);
++		touch_wait(20);
++		uint8_t rb = 0;
++		(void)ap_rmi_read(ap_f01_c, &rb, 1);
++		printf("BERGAMOTA TOUCH: F01 ctrl0 %#x -> %#x readback=%#x werr=%d\n",
++		    old, ctrl, rb, werr);
++	} else {
++		int werr = ap_rmi_write(ap_f01_c, 0x84);
++		printf("BERGAMOTA TOUCH: F01 ctrl0 read failed %d, wrote 0x84 err=%d\n", rerr, werr);
+ 	}
+-	(void)ap_rmi_write((uint8_t)(ap_f01_c + 1u), 0x3f);
+ 	uint8_t st2[2] = {0};
+ 	if (ap_rmi_read(ap_f01_d, st2, sizeof(st2)) != 0) {
+ 		printf("BERGAMOTA TOUCH: F01 status read failed\n");
+ 		return false;
+ 	}
+ 	printf("BERGAMOTA TOUCH: F01 status=%#x int=%#x\n", st2[0], st2[1]);
++	if (st2[0] & 0x80) {
++		uint8_t tmp = 0, ic = 0;
++		(void)ap_rmi_read((uint8_t)(ap_f01_d + 1), &tmp, 1);
++		(void)ap_rmi_write(ap_f01_c, 0x84);
++		touch_wait(50);
++		(void)ap_rmi_read(ap_f01_c, &ic, 1);
++		(void)ap_rmi_read(ap_f01_d, st2, sizeof(st2));
++		printf("BERGAMOTA TOUCH: F01 retry ctrl0=%#x status=%#x int=%#x\n",
++		    ic, st2[0], st2[1]);
++	}
+ 	return true;
+ }
+ 
+ static bool
+ ap_f12_setup(void)
+ {
+-	if (ap_query_offsets(0x04, ap_coff, sizeof(ap_coff)) != 0 ||
+-	    ap_query_offsets(0x07, ap_doff, sizeof(ap_doff)) != 0) {
++	uint8_t raw[12] = {0};
++	if (ap_rmi_read(ap_f12_q, raw, sizeof(raw)) != 0) {
++		printf("BERGAMOTA TOUCH: F12 query read failed\n");
++		return false;
++	}
++	printf("BERGAMOTA TOUCH: F12 query q=%#x raw=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++	    ap_f12_q, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6],
++	    raw[7], raw[8], raw[9], raw[10], raw[11]);
++	if (!(raw[0] & 1u)) {
++		printf("BERGAMOTA TOUCH: F12 no register descriptors\n");
++		return false;
++	}
++	if (ap_desc_read((uint8_t)(ap_f12_q + 4), ap_coff, ap_csize, ap_cnsub) != 0 ||
++	    ap_desc_read((uint8_t)(ap_f12_q + 7), ap_doff, ap_dsize, ap_dnsub) != 0) {
+ 		printf("BERGAMOTA TOUCH: F12 register descriptors failed\n");
+ 		return false;
+ 	}
+-	uint8_t b[4] = {0};
+-	if (ap_coff[8] != 0xff && ap_rmi_read((uint8_t)(ap_f12_c + ap_coff[8]), b, 4) == 0) {
+-		int mx = b[0] | (b[1] << 8), my = b[2] | (b[3] << 8);
+-		printf("BERGAMOTA TOUCH: F12 max xy=%dx%d\n", mx, my);
+-		if (mx > 0) ap_xraw = mx + 1;
+-		if (my > 0) ap_yraw = my + 1;
+-	}
+-	if (ap_coff[23] != 0xff && ap_rmi_read((uint8_t)(ap_f12_c + ap_coff[23]), b, 2) == 0) {
+-		if (b[1] > 0 && b[1] <= 10) ap_max_fingers = b[1];
+-	}
+-	if (ap_coff[28] != 0xff && ap_rmi_read((uint8_t)(ap_f12_c + ap_coff[28]), b, 1) == 0) {
+-		unsigned n = 0;
+-		for (unsigned i = 0; i < 8; ++i) n += (b[0] >> i) & 1u;
+-		if (n >= 5 && n <= 16) ap_finger_bytes = (uint8_t)n;
+-	}
+-	printf("BERGAMOTA TOUCH: F12 q=%#x c=%#x d=%#x doff1=%#x doff15=%#x fingers=%u bytes=%u raw=%dx%d\n",
+-	    ap_f12_q, ap_f12_c, ap_f12_d, ap_doff[1], ap_doff[15],
+-	    ap_max_fingers, ap_finger_bytes, ap_xraw, ap_yraw);
+-	return ap_doff[1] != 0xff && ap_doff[15] != 0xff;
++	if (ap_csize[8] != 0 && ap_coff[8] != 0xffff) {
++		uint8_t b[15] = {0};
++		unsigned n = ap_csize[8] > sizeof(b) ? sizeof(b) : ap_csize[8];
++		if (ap_rmi_read((uint8_t)(ap_f12_c + ap_coff[8]), b, n) == 0) {
++			int mx = b[0] | (b[1] << 8), my = b[2] | (b[3] << 8);
++			printf("BERGAMOTA TOUCH: F12 control8 off=%u size=%u max xy=%dx%d\n",
++			    ap_coff[8], ap_csize[8], mx, my);
++			if (mx > 0) {
++				ap_xraw = mx + 1;
++			}
++			if (my > 0) {
++				ap_yraw = my + 1;
++			}
++		}
++	}
++	if (ap_dsize[1] != 0 && ap_doff[1] != 0xffff) {
++		unsigned nf = ap_dnsub[1];
++		if (nf == 0 && ap_dsize[1] >= 8) {
++			nf = ap_dsize[1] / 8;
++		}
++		if (nf > TOUCH_MAX) {
++			nf = TOUCH_MAX;
++		}
++		if (nf > 0) {
++			ap_max_fingers = (uint8_t)nf;
++		}
++		ap_finger_bytes = 8;
++		printf("BERGAMOTA TOUCH: F12 data1 off=%u size=%u subpkt=%u fingers=%u\n",
++		    ap_doff[1], ap_dsize[1], ap_dnsub[1], ap_max_fingers);
++	}
++	if (ap_dsize[15] != 0 && ap_doff[15] != 0xffff) {
++		printf("BERGAMOTA TOUCH: F12 data15 off=%u size=%u\n", ap_doff[15], ap_dsize[15]);
++	}
++	printf("BERGAMOTA TOUCH: F12 q=%#x c=%#x d=%#x raw=%dx%d\n",
++	    ap_f12_q, ap_f12_c, ap_f12_d, ap_xraw, ap_yraw);
++	return ap_dsize[1] != 0 && ap_doff[1] != 0xffff;
+ }
+ 
+ static void
+ ap_frame(void)
+ {
+-	uint8_t att[2] = {0};
+-	int x[TOUCH_MAX] = {0}, y[TOUCH_MAX] = {0};
+-	uint32_t mask = 0;
+-	if (ap_rmi_read((uint8_t)(ap_f12_d + ap_doff[15]), att, 2) != 0) {
++	if (ap_dsize[1] == 0 || ap_doff[1] == 0xffff) {
+ 		return;
+ 	}
+-	unsigned val = att[0] | ((unsigned)att[1] << 8);
+-	unsigned num = 0;
+-	while (num < ap_max_fingers && num < TOUCH_MAX && val >= (1u << num)) {
+-		num++;
+-	}
+-	if (num == 0) {
+-		touch_report(0, st.x, st.y);
+-		return;
++	uint8_t buf[TOUCH_MAX * 8];
++	unsigned len = ap_dsize[1];
++	if (len > sizeof(buf)) {
++		len = sizeof(buf);
+ 	}
+-	uint8_t buf[TOUCH_MAX * 16];
+-	if (ap_rmi_read((uint8_t)(ap_f12_d + ap_doff[1]), buf, num * ap_finger_bytes) != 0) {
++	if (ap_rmi_read((uint8_t)(ap_f12_d + ap_doff[1]), buf, len) != 0) {
+ 		return;
+ 	}
++	int x[TOUCH_MAX] = {0}, y[TOUCH_MAX] = {0};
++	uint32_t mask = 0;
++	unsigned slots = len / ap_finger_bytes;
+ 	unsigned n = 0;
+-	for (unsigned i = 0; i < num && n < TOUCH_MAX; ++i) {
++	for (unsigned i = 0; i < slots && n < TOUCH_MAX; ++i) {
+ 		const uint8_t *o = buf + i * ap_finger_bytes;
+ 		uint8_t tool = o[0];
+-		if (tool != 1u && tool != 6u) {
++		if (tool == 0) {
+ 			continue;
+ 		}
+ 		int rx = o[1] | (o[2] << 8);
