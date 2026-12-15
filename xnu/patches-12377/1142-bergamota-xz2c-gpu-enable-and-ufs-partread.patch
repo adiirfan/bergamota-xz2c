@@ -1,0 +1,105 @@
+--- a/bsd/dev/bergamota_ufs.c
++++ b/bsd/dev/bergamota_ufs.c
+@@ -42,6 +42,7 @@
+ #include <sys/sysctl.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
++#include <kern/kalloc.h>
+ #include <kern/clock.h>
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+@@ -1291,7 +1292,7 @@
+     "last console bytes of the previous boot (patch 1020)");
+ 
+ /* The tail of this boot's console ring (64 KiB), for remote debugging over SSH. */
+-#define BERGAMOTA_LOG_TAIL 65536u
++#define BERGAMOTA_LOG_TAIL (1u << 20)
+ static char bergamota_log_tail[BERGAMOTA_LOG_TAIL + 1];
+ static int
+ bergamota_log_tail_sysctl SYSCTL_HANDLER_ARGS
+@@ -1695,6 +1696,85 @@
+ 
+ SYSCTL_NODE(_kern, OID_AUTO, bergamota_ufs, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
+     "BERGAMOTA UFS root device: I/O counters and durability controls (patch 0221)");
++
++/* Read-only raw partition chunks for firmware extraction over SSH. */
++static char ufs_part_name[32] = "vendor_a";
++static uint64_t ufs_part_off;
++
++static int
++ufs_partname_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	char buf[32];
++	strlcpy(buf, ufs_part_name, sizeof(buf));
++	int error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
++	if (error || req->newptr == USER_ADDR_NULL) {
++		return error;
++	}
++	strlcpy(ufs_part_name, buf, sizeof(ufs_part_name));
++	return 0;
++}
++
++static int
++ufs_partinfo_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	char buf[96];
++	uint8_t lun = 0;
++	uint64_t bytes = 0;
++	int error = bergamota_ufs_part_size(ufs_part_name, &lun, &bytes);
++	if (error) {
++		return error;
++	}
++	int n = snprintf(buf, sizeof(buf), "name=%s lun=%u bytes=%llu off=%llu\n", ufs_part_name,
++	    (unsigned)lun, (unsigned long long)bytes, (unsigned long long)ufs_part_off);
++	return SYSCTL_OUT(req, buf, (size_t)n + 1);
++}
++
++#define UFS_PART_CHUNK 65536u
++static int
++ufs_partdata_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	if (req->oldptr == USER_ADDR_NULL) {
++		return SYSCTL_OUT(req, NULL, UFS_PART_CHUNK);
++	}
++	if (req->newptr != USER_ADDR_NULL) {
++		return EPERM;
++	}
++	uint8_t lun = 0;
++	uint64_t bytes = 0;
++	int error = bergamota_ufs_part_size(ufs_part_name, &lun, &bytes);
++	if (error) {
++		return error;
++	}
++	if (ufs_part_off >= bytes) {
++		return EINVAL;
++	}
++	uint32_t len = (uint32_t)MIN((uint64_t)UFS_PART_CHUNK, bytes - ufs_part_off);
++	uint8_t *buf = kalloc_data(len, Z_WAITOK);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	error = bergamota_ufs_read_part(ufs_part_name, ufs_part_off, buf, len);
++	if (!error) {
++		error = SYSCTL_OUT(req, buf, len);
++	}
++	kfree_data(buf, len);
++	return error;
++}
++
++SYSCTL_PROC(_kern_bergamota_ufs, OID_AUTO, partname,
++    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, ufs_partname_sysctl, "A",
++    "partition name for partdata/partinfo (default vendor_a)");
++SYSCTL_QUAD(_kern_bergamota_ufs, OID_AUTO, partoff, CTLFLAG_RW | CTLFLAG_LOCKED, &ufs_part_off,
++    "byte offset for partdata");
++SYSCTL_PROC(_kern_bergamota_ufs, OID_AUTO, partinfo,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, ufs_partinfo_sysctl, "A",
++    "size and LUN of the selected partition");
++SYSCTL_PROC(_kern_bergamota_ufs, OID_AUTO, partdata,
++    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, ufs_partdata_sysctl, "S",
++    "read 64 KiB of the selected partition at partoff");
+ SYSCTL_PROC(_kern_bergamota_ufs, OID_AUTO, flush, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED, 0, 0,
+     bergamota_ufs_flush_sysctl, "I", "write 1: sync every mount (MNT_WAIT) and SYNCHRONIZE CACHE now");
+ SYSCTL_QUAD(_kern_bergamota_ufs, OID_AUTO, reads, CTLFLAG_RD | CTLFLAG_LOCKED, &ss.reads, "READ(10) commands completed");
