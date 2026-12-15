@@ -1,0 +1,104 @@
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -271,6 +271,8 @@
+ public:
+ 	uint64_t      fPhys;
+ 	uint32_t      fWidth, fHeight, fRowBytes;
++	uint32_t      fPanelStride, fPanelBpp;
++	uintptr_t     fPanelVA;         /* 24 bpp panel mapping (0 = direct 32 bpp) */
+ 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+ 	/*
+@@ -546,6 +548,7 @@
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
++	void panelPresent(void);
+ 	void presentScaled(BergamotaSurface *s, uintptr_t src, int32_t sx, int32_t sy,
+ 	    int32_t dx, int32_t dy, int32_t w, int32_t h);
+ };
+@@ -588,11 +591,16 @@
+ 	fPhys = video.v_baseAddr;
+ 	fWidth = (uint32_t)video.v_width;
+ 	fHeight = (uint32_t)video.v_height;
+-	fRowBytes = (uint32_t)video.v_rowBytes;
+-	if (fPhys == 0 || fWidth == 0 || fHeight == 0 || fRowBytes < fWidth * 4) {
++	fPanelStride = (uint32_t)video.v_rowBytes;
++	fPanelBpp = fWidth ? fPanelStride / fWidth : 0;
++	if (fPhys == 0 || fWidth == 0 || fHeight == 0 || (fPanelBpp != 3 && fPanelBpp != 4)) {
+ 		IOLog("BERGAMOTA FB: no boot framebuffer\n");
+ 		return false;
+ 	}
++	/* 24 bpp panels (Xperia XZ2 Compact): keep the internal BGRA surface in
++	 * a scratch region of the splash carve-out and convert it to RGB888. */
++	fPanelVA = 0;
++	fRowBytes = fPanelBpp == 3 ? fWidth * 4 : fPanelStride;
+ 	uint32_t accelOn = 1;
+ 	(void)PE_parse_boot_argn("bergamotaaccel", &accelOn, sizeof(accelOn));
+ 	IOAcceleratorES *accel = accelOn ? OSTypeAlloc(IOAcceleratorES) : NULL;
+@@ -680,7 +688,26 @@
+ 	}
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+-	fSurface = bergamota_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, BERGAMOTA_FB_FORMAT_BGRA);
++	uint64_t surfacePhys = fPhys;
++	if (fPanelBpp == 3) {
++		uint64_t panelBytes = (uint64_t)fPanelStride * fHeight;
++		uint64_t scratchPhys = (fPhys + panelBytes + 0xfffffu) & ~0xfffffULL;
++		uint64_t scratchBytes = (uint64_t)fRowBytes * fHeight;
++		uint64_t regionEnd = fPhys + 0x2400000ULL;
++		if (scratchPhys + scratchBytes > regionEnd) {
++			IOLog("BERGAMOTA FB: 24 bpp scratch does not fit the splash region\n");
++			return false;
++		}
++		surfacePhys = scratchPhys;
++		fPanelVA = ml_io_map((vm_offset_t)fPhys, (vm_size_t)panelBytes);
++		if (fPanelVA == 0) {
++			IOLog("BERGAMOTA FB: 24 bpp panel map failed\n");
++			return false;
++		}
++		IOLog("BERGAMOTA FB: 24 bpp RGB888 panel %ux%u stride %u, BGRA scratch at 0x%llx\n",
++		    fWidth, fHeight, fPanelStride, scratchPhys);
++	}
++	fSurface = bergamota_surface_create_physical(surfacePhys, fWidth, fHeight, fRowBytes, BERGAMOTA_FB_FORMAT_BGRA);
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+@@ -3525,6 +3552,28 @@
+ }
+ 
+ void
++AppleCLCD::panelPresent(void)
++{
++	if (fPanelVA == 0) {
++		return;
++	}
++	const uint32_t *src = (const uint32_t *)fPixels;
++	volatile uint8_t *dst = (volatile uint8_t *)fPanelVA;
++	const uint32_t sw = fRowBytes / 4;
++	for (uint32_t y = 0; y < fHeight; y++) {
++		const uint32_t *srow = src + (uint64_t)y * sw;
++		volatile uint8_t *drow = dst + (uint64_t)y * fPanelStride;
++		for (uint32_t x = 0; x < fWidth; x++) {
++			uint32_t c = srow[x];
++			drow[x * 3] = (uint8_t)(c >> 16);
++			drow[x * 3 + 1] = (uint8_t)(c >> 8);
++			drow[x * 3 + 2] = (uint8_t)c;
++		}
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+@@ -3696,6 +3745,8 @@
+ 	}
+ 	if (fFlip) {
+ 		scanTo(back);
++	} else {
++		panelPresent();
+ 	}
+ 	uint64_t tcpd = mach_absolute_time() - tcp0;
+ 	uint64_t tcpx = (fSt.latchWaitAbs - tlw0) + (fHudDrawAbs - thd0);      /* latch waits and the HUD are not the copy */

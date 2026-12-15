@@ -1,0 +1,11 @@
+--- a/bsd/dev/bergamota_keys.c
++++ b/bsd/dev/bergamota_keys.c
+@@ -142,7 +142,7 @@
+ 		printf("BERGAMOTA KEYS: disabled (bergamotakeys=0)\n");
+ 		return;
+ 	}
+-	if (bergamota_board_beryllium()) {
++	if (bergamota_board_beryllium() || bergamota_board_apollo()) {
+ 		keys_gpio_base = 0xc500u;
+ 		keys_gpio_ppid = 0x0c5u;
+ 	}
