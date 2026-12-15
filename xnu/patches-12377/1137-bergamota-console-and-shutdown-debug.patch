@@ -1,0 +1,62 @@
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -1070,6 +1070,17 @@
+ 	PE_parse_boot_argn("disable-uart-irq", &disable_uart_irq, sizeof(disable_uart_irq));
+ 
+ 	fbcon_probe();
++	if (fbcon_base != NULL) {
++		/*
++		 * BERGAMOTA: use the boot framebuffer as the kernel console. xnu-12377 returns
++		 * early below when no serial-device phandle is set, so fbcon was registered but
++		 * never selected (the screen stayed on the early console only).
++		 */
++		uart_initted = true;
++		serial_do_transmit = 1;
++		bergamota_fbcon_serial_functions.init();
++		return 1;
++	}
+ 
+ 	// Get the phandle of the serial device XNU has been configured to use.
+ 	uint32_t phandle;
+--- a/osfmk/arm64/bergamota_early.c
++++ b/osfmk/arm64/bergamota_early.c
+@@ -155,7 +155,9 @@
+ void
+ bergamota_early_panic(const char *fmt, va_list *args)
+ {
+-	if (early_disabled || early_panicking) {
++	unsigned int nested = early_panicking;
++
++	if (early_disabled) {
+ 		return;
+ 	}
+ 	early_panicking = 1;
+@@ -166,7 +168,7 @@
+ 			bergamota_early_draw(early_ring[i]);
+ 		}
+ 	}
+-	bergamota_early_string("\nBERGAMOTA EARLY PANIC: ");
++	bergamota_early_string(nested ? "\nBERGAMOTA EARLY NESTED PANIC: " : "\nBERGAMOTA EARLY PANIC: ");
+ 	va_list copy;
+ 	va_copy(copy, *args);
+ 	_doprnt(fmt, &copy, bergamota_early_putc, 16);
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1006,6 +1006,7 @@
+ 	static boolean_t  panic_begin_called = FALSE;
+ 
+ 	if (type == kPEHaltCPU || type == kPERestartCPU || type == kPEUPSDelayHaltCPU) {
++		IOLog("BERGAMOTA: shutdown/restart request type %u\n", type);
+ 		/* If we're in the panic path, the locks and memory allocations required below
+ 		 *  could fail. So just try to reboot instead of risking a nested panic.
+ 		 */
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -151,6 +151,7 @@
+ #endif
+ #endif
+ 	if (!error) {
++		printf("BERGAMOTA: reboot(2) opt 0x%x from %s (pid %d)\n", uap->opt, p->p_comm, p->p_pid);
+ 		OSBitOrAtomic(P_REBOOT, &p->p_flag);  /* No more signals for this proc */
+ 		error = reboot_kernel(uap->opt, message);
+ 	}
