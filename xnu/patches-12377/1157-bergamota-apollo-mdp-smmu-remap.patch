@@ -1,0 +1,102 @@
+--- a/bsd/dev/bergamota_smmu.c
++++ b/bsd/dev/bergamota_smmu.c
+@@ -240,6 +240,70 @@
+ }
+ 
+ /*
++ * Apollo MDP streams (0x880, 0xc80): ABL leaves them in one translating context
++ * bank that only maps the splash region. Repoint the SMRs that match them
++ * (SMR 0/1, id masked on bit 3) at our shared identity bank (IOVA == PA for
++ * 0x80000000..0x27fffffff), so the MDP can fetch IOSurfaces from the low pool
++ * as well as the splash buffers. Existing TLB entries and the new identity map
++ * resolve the panel buffers to the same physical addresses, so the live stream
++ * does not fault during the change.
++ */
++int
++bergamota_smmu_map_mdp(void)
++{
++	static const uint32_t mdp_sids[2] = { 0x880, 0xc80 };
++	int error = EIO;
++
++	if (__atomic_exchange_n(&smmu_lock, 1, __ATOMIC_ACQUIRE)) {
++		return EBUSY;
++	}
++	if (smmu_base == 0) {
++		smmu_base = ml_io_map(SMMU_PA, SMMU_SIZE);
++		if (smmu_base == 0) {
++			printf("BERGAMOTA SMMU: MDP remap: map failed\n");
++			goto out;
++		}
++	}
++	if (smmu_cb < 0) {
++		error = smmu_bank_create();
++		if (error) {
++			goto out;
++		}
++	}
++	error = 0;
++	for (unsigned s = 0; s < 2; s++) {
++		uint32_t sid = mdp_sids[s];
++		unsigned hits = 0;
++		for (unsigned i = 0; i < smmu_nsmr && i < 128; i++) {
++			uint32_t smr = smmu_rd(0x800 + 4 * i);
++			if (!(smr & (1u << 31))) {
++				continue;
++			}
++			uint32_t mask = (smr >> 16) & 0x7fff;
++			if (((smr ^ sid) & ~mask & 0x7fff) != 0) {
++				continue;
++			}
++			smmu_wr(0xc00 + 4 * i, (uint32_t)smmu_cb);
++			uint32_t s2cr = smmu_rd(0xc00 + 4 * i);
++			bool ok = ((s2cr >> 16) & 3) == 0 && (s2cr & 0xff) == (uint32_t)smmu_cb;
++			printf("BERGAMOTA SMMU: MDP sid 0x%x smr %u s2cr 0x%x -> cb %d (%s)\n",
++			    sid, i, s2cr, smmu_cb, ok ? "translate" : "REFUSED");
++			if (!ok) {
++				error = EIO;
++			}
++			hits++;
++		}
++		if (hits == 0) {
++			printf("BERGAMOTA SMMU: MDP sid 0x%x: no matching SMR\n", sid);
++			error = ENOENT;
++		}
++	}
++out:
++	__atomic_store_n(&smmu_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
++
++/*
+  * READ ONLY. What does apps_smmu do with stream id sid right now? Logs every
+  * stream match register that matches it (SMR under its mask), the S2CR it
+  * selects and, for a translating one, the context bank's CBAR/CBA2R
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -67,6 +67,7 @@
+ #include "../../../bsd/dev/bergamota_board.h"
+ #include "../../../bsd/dev/bergamota_spmi.h"
+ extern "C" int bergamota_smmu_probe_sid(unsigned sid, unsigned level); /* bsd/dev/bergamota_smmu.c, read only */
++extern "C" int bergamota_smmu_map_mdp(void); /* bsd/dev/bergamota_smmu.c: point MDP streams at the identity bank */
+ extern "C" void bergamota_fb_stats_publish(const char *text);       /* bsd/dev/bergamota_fb.c: sysctl kern.bergamota_fb */
+ extern "C" int bergamota_fb_hud;
+ extern "C" uint32_t bergamota_gpu_fence_snapshot(void);     /* bsd/dev/bergamota_a630.c (0229) */
+@@ -809,8 +810,17 @@
+ 			if (!fHw || !fFlip) {
+ 				IOLog("BERGAMOTA FB: bergamotafb_zc needs a working bergamotafb_hw=1; zero-copy off\n");
+ 			} else {
+-				int force = 0;
++				int force = 0, remap = 0;
+ 				PE_parse_boot_argn("bergamotafb_zcforce", &force, sizeof(force));
++				PE_parse_boot_argn("bergamotafb_smmuremap", &remap, sizeof(remap));
++				if (!fZcOK && remap && bergamota_board_apollo()) {
++					if (bergamota_smmu_map_mdp() == 0) {
++						fZcOK = true;
++						IOLog("BERGAMOTA FB: MDP streams moved to the identity context bank: zero-copy usable\n");
++					} else {
++						IOLog("BERGAMOTA FB: MDP SMMU remap failed; zero-copy stays off\n");
++					}
++				}
+ 				if (force && !fZcOK) {
+ 					fZcOK = true;
+ 					IOLog("BERGAMOTA FB: bergamotafb_zcforce=1: MDP SMMU treated as bypass although the probe did not say so "
