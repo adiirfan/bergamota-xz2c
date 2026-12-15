@@ -1,0 +1,83 @@
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -38,6 +38,9 @@
+  * the first swap on (it still reaches the persistent log; panics draw).
+  */
+ #include "BergamotaSurface.h"
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
+ 
+ extern "C" int bergamota_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void bergamota_bootlog_stop(void);     /* osfmk/console/video_console.c: the -v boot log stops at the first frame */
+@@ -3602,6 +3605,70 @@
+ 		}
+ 		const uint8_t *base = (const uint8_t *)(src + s->offset);
+ 		uint32_t stride = s->bytesPerRow;
++#if defined(__ARM_NEON)
++		/* Device fast path: panel 1080x2160, canvas 828x1792, panel stride 3240.
++		 * Horizontal nearest-neighbour repeats with period 30 output pixels = 23 source pixels
++		 * (1080/828 = 30/23), so the 15 four-pixel phases below index a 32-byte window of the
++		 * source row with one tbl instruction and emit 4 BGR888 pixels per iteration. */
++		if (fWidth == 1080 && fLogicalW == 828 && fHeight == 2160 && w == 828 && h == 1792 &&
++		    fScale == 2 && fPanelStride == 3240) {
++			uint8_t xtab[15][16] __attribute__((aligned(16)));
++			for (uint32_t g = 0; g < 15; g++) {
++				uint32_t x = g * 4;
++				uint32_t b0 = (uint32_t)((uint64_t)x * 828 / 1080);
++				for (uint32_t j = 0; j < 4; j++) {
++					uint32_t lj = (uint32_t)((uint64_t)(x + j) * 828 / 1080);
++					uint32_t rel = (lj - b0) * 4;
++					xtab[g][j * 3 + 0] = (uint8_t)(rel + 0);
++					xtab[g][j * 3 + 1] = (uint8_t)(rel + 1);
++					xtab[g][j * 3 + 2] = (uint8_t)(rel + 2);
++				}
++				for (uint32_t j = 12; j < 16; j++) {
++					xtab[g][j] = 0;
++				}
++			}
++			int32_t last_ly = -1;
++			uint8_t *last_drow = NULL;
++			for (uint32_t py = 0; py < 2160; py++) {
++				uint32_t ly = (uint32_t)((uint64_t)py * 1792 / 2160);
++				uint8_t *drow = (uint8_t *)fPanelVA + (uint64_t)py * 3240;
++				if ((int32_t)ly == last_ly) {
++					memcpy(drow, last_drow, 3240);      /* repeated source row */
++					continue;
++				}
++				last_ly = (int32_t)ly;
++				last_drow = drow;
++				const uint8_t *srow = base + (uint64_t)ly * stride;
++				uint32_t px = 0, phase = 0;
++				for (; px + 4 <= 1080; px += 4) {
++					uint32_t lx = fXMap[px];
++					if (lx + 8 > 828 || px + 4 >= 1080) {
++						break;
++					}
++					const uint8_t *sp = srow + (uint64_t)lx * 4;
++					uint8x16_t a = vld1q_u8(sp);
++					uint8x16_t b = vld1q_u8(sp + 16);
++					uint8x16x2_t t = { a, b };
++					uint8x16_t r = vqtbl2q_u8(t, vld1q_u8(&xtab[phase][0]));
++					vst1q_u8(drow + (uint64_t)px * 3, r);
++					if (++phase == 15) {
++						phase = 0;
++					}
++				}
++				for (; px < 1080; px++) {
++					uint32_t c = *(const uint32_t *)(srow + (uint64_t)fXMap[px] * 4);
++					uint8_t *d = drow + (uint64_t)px * 3;
++					d[0] = (uint8_t)c;
++					d[1] = (uint8_t)(c >> 8);
++					d[2] = (uint8_t)(c >> 16);
++				}
++			}
++			bergamota_dma_sync_va((const void *)fPanelVA, (size_t)fPanelBytes);
++			ok = true;
++			s->release();
++			return ok;
++		}
++#endif
+ 		uint32_t *dst = (uint32_t *)fPanelVA;
+ 		uint32_t dw = fPanelStride / 4;
+ 		for (uint32_t py = 0; py < fHeight; py++) {
