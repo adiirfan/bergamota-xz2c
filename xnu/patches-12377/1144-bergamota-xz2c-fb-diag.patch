@@ -1,0 +1,33 @@
+--- a/iokit/Kernel/arm/BergamotaFramebuffer.cpp
++++ b/iokit/Kernel/arm/BergamotaFramebuffer.cpp
+@@ -3545,6 +3545,30 @@
+ 			drow[i] = srow[fXMap[i]];
+ 		}
+ 	}
++	static unsigned diag;
++	if (diag < 8) {
++		diag++;
++		unsigned snz = 0, dnz = 0, s0 = 0, d0 = 0;
++		uint32_t s00 = 0, d00 = 0;
++		for (uint32_t y = 0; y < (uint32_t)h; y += 16) {
++			const uint32_t *sr = (const uint32_t *)(base + (uint64_t)(sy + y) * s->bytesPerRow);
++			for (int32_t x = 0; x < w; x += 16) {
++				uint32_t v = sr[sx + x];
++				if (v) { snz++; if (!s0) s0 = v; }
++			}
++		}
++		for (uint32_t y = 0; y < fHeight; y += 32) {
++			const uint32_t *dr = (const uint32_t *)(fDraw + (uint64_t)y * fRowBytes);
++			for (uint32_t x = 0; x < fWidth; x += 32) {
++				uint32_t v = dr[x];
++				if (v) { dnz++; if (!d0) d0 = v; }
++			}
++		}
++		s00 = *(const uint32_t *)base;
++		d00 = *(const uint32_t *)fDraw;
++		IOLog("BERGAMOTA FB: diag %u surf %u %dx%d src_nz=%u dst_nz=%u src0=%08x dst0=%08x s0=%08x d0=%08x\n",
++		    diag, s->id, s->width, s->height, snz, dnz, s00, d00, s0, d0);
++	}
+ }
+ 
+ void
