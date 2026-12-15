@@ -1,0 +1,11 @@
+--- a/iokit/Kernel/arm/BergamotaAdrenoABI.h
++++ b/iokit/Kernel/arm/BergamotaAdrenoABI.h
+@@ -22,7 +22,7 @@
+ #include <stdint.h>
+ 
+ /* IOServiceMatching() name of the service; IOServiceOpen(type 0) gives the connection. */
+-#define BERGAMOTA_GPU_SERVICE_NAME          "BergamotaAdreno630"
++#define BERGAMOTA_GPU_SERVICE_NAME          "SweetAdreno630"
+ #define BERGAMOTA_GPU_ABI_VERSION           1
+ 
+ /* Selectors of IOConnectCallStructMethod. */
