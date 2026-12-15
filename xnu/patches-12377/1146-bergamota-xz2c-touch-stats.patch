@@ -1,0 +1,118 @@
+--- a/bsd/dev/bergamota_touch.c
++++ b/bsd/dev/bergamota_touch.c
+@@ -20,6 +20,7 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/errno.h>
++#include <sys/sysctl.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+@@ -1121,6 +1122,30 @@
+ static uint8_t ap_cnsub[AP_F12_REGS], ap_dnsub[AP_F12_REGS];
+ static uint8_t ap_finger_bytes = 8, ap_max_fingers = 10;
+ static int ap_xraw = 1080, ap_yraw = 2160;
++static unsigned ap_dtotal;
++static uint64_t ap_frames, ap_errs, ap_hits;
++static uint8_t ap_last_raw[8];
++static uint32_t ap_last_mask;
++static uint16_t ap_last_x, ap_last_y;
++static bool ap_ready;
++
++static int
++bergamota_touch_stats_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	char buf[256];
++	int n = snprintf(buf, sizeof(buf),
++	    "ready=%d frames=%llu errs=%llu hits=%llu total=%u dsize1=%u raw=%02x %02x %02x %02x %02x %02x %02x %02x mask=%#x x=%u y=%u\n",
++	    ap_ready ? 1 : 0, (unsigned long long)ap_frames, (unsigned long long)ap_errs,
++	    (unsigned long long)ap_hits, ap_dtotal, ap_dsize[1],
++	    ap_last_raw[0], ap_last_raw[1], ap_last_raw[2], ap_last_raw[3],
++	    ap_last_raw[4], ap_last_raw[5], ap_last_raw[6], ap_last_raw[7],
++	    ap_last_mask, (unsigned)ap_last_x, (unsigned)ap_last_y);
++	return SYSCTL_OUT(req, buf, (size_t)n + 1);
++}
++SYSCTL_PROC(_kern, OID_AUTO, bergamota_touch_stats,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, bergamota_touch_stats_sysctl, "A",
++    "BERGAMOTA touch poller state and last frame");
+ 
+ static int
+ ap_rmi_read(uint8_t reg, uint8_t *buf, unsigned len)
+@@ -1355,6 +1380,13 @@
+ 	if (ap_dsize[15] != 0 && ap_doff[15] != 0xffff) {
+ 		printf("BERGAMOTA TOUCH: F12 data15 off=%u size=%u\n", ap_doff[15], ap_dsize[15]);
+ 	}
++	ap_dtotal = 0;
++	for (unsigned i = 0; i < AP_F12_REGS; ++i) {
++		if (ap_doff[i] != 0xffff && ap_dsize[i] != 0 &&
++		    ap_doff[i] + ap_dsize[i] > ap_dtotal) {
++			ap_dtotal = ap_doff[i] + ap_dsize[i];
++		}
++	}
+ 	printf("BERGAMOTA TOUCH: F12 q=%#x c=%#x d=%#x raw=%dx%d\n",
+ 	    ap_f12_q, ap_f12_c, ap_f12_d, ap_xraw, ap_yraw);
+ 	return ap_dsize[1] != 0 && ap_doff[1] != 0xffff;
+@@ -1366,14 +1398,24 @@
+ 	if (ap_dsize[1] == 0 || ap_doff[1] == 0xffff) {
+ 		return;
+ 	}
+-	uint8_t buf[TOUCH_MAX * 8];
+-	unsigned len = ap_dsize[1];
++	uint8_t buf[90];
++	unsigned len = ap_dtotal ? ap_dtotal : ap_dsize[1];
+ 	if (len > sizeof(buf)) {
+ 		len = sizeof(buf);
+ 	}
+-	if (ap_rmi_read((uint8_t)(ap_f12_d + ap_doff[1]), buf, len) != 0) {
++	int err = ap_rmi_read((uint8_t)(ap_f12_d + ap_doff[1]), buf, len);
++	if (err != 0) {
++		ap_errs++;
++		if (ap_errs <= 5 || (ap_errs % 1000u) == 0) {
++			printf("BERGAMOTA TOUCH: data read err=%d len=%u errs=%llu\n",
++			    err, len, (unsigned long long)ap_errs);
++		}
+ 		return;
+ 	}
++	ap_frames++;
++	for (unsigned i = 0; i < 8 && i < len; ++i) {
++		ap_last_raw[i] = buf[i];
++	}
+ 	int x[TOUCH_MAX] = {0}, y[TOUCH_MAX] = {0};
+ 	uint32_t mask = 0;
+ 	unsigned slots = len / ap_finger_bytes;
+@@ -1384,6 +1426,11 @@
+ 		if (tool == 0) {
+ 			continue;
+ 		}
++		if (ap_hits < 5) {
++			printf("BERGAMOTA TOUCH: hit %llu tool=%u raw=%02x %02x %02x %02x %02x %02x %02x %02x\n",
++			    (unsigned long long)(ap_hits + 1), tool, o[0], o[1], o[2], o[3],
++			    o[4], o[5], o[6], o[7]);
++		}
+ 		int rx = o[1] | (o[2] << 8);
+ 		int ry = o[3] | (o[4] << 8);
+ 		int px = (int)((int64_t)rx * 1080 / ap_xraw);
+@@ -1394,8 +1441,14 @@
+ 		if (py > 2159) py = 2159;
+ 		x[n] = px; y[n] = py;
+ 		mask |= 1u << n;
++		ap_last_x = (uint16_t)px;
++		ap_last_y = (uint16_t)py;
+ 		n++;
+ 	}
++	if (mask != 0) {
++		ap_hits++;
++	}
++	ap_last_mask = mask;
+ 	touch_report(mask, x, y);
+ }
+ 
+@@ -1441,6 +1494,7 @@
+ 		printf("BERGAMOTA TOUCH: apollo probe failed\n");
+ 		goto out;
+ 	}
++	ap_ready = true;
+ 	printf("BERGAMOTA TOUCH: apollo ready, polling every 10 ms\n");
+ 	unsigned errors = 0;
+ 	while (!st.dead) {
