@@ -1,0 +1,47 @@
+--- a/bsd/dev/bergamota_usb.c
++++ b/bsd/dev/bergamota_usb.c
+@@ -790,7 +790,7 @@
+ static void
+ ud_net_start(void)
+ {
+-	int net = bergamota_board_beryllium() ? 1 : 0;
++	int net = (bergamota_board_beryllium() || bergamota_board_apollo()) ? 1 : 0;
+ 	int route = 0;
+ 
+ 	PE_parse_boot_argn("bergamotanet", &net, sizeof(net));
+@@ -1969,7 +1969,7 @@
+ 	 * traffic (2026-10-20, boots 0105u/0108l); QUSB2 PWR_CTRL1.POWER_DOWN
+ 	 * left set by ABL was the cause. bergamotausbfix=0 turns it off.
+ 	 */
+-	int fix = bergamota_board_beryllium() ? 1 : 0;
++	int fix = (bergamota_board_beryllium() || bergamota_board_apollo()) ? 1 : 0;
+ 	PE_parse_boot_argn("bergamotausbfix", &fix, sizeof(fix));
+ 	return fix == 1 ? 7 : (fix & 7);
+ }
+@@ -2048,7 +2048,7 @@
+ 	 * from the QUSB2 UTMI clock instead, as Linux dwc3_qcom_select_utmi_clk()
+ 	 * does for "qcom,select-utmi-as-pipe-clk" (QSCRATCH_GENERAL_CFG).
+ 	 */
+-	if (bergamota_board_beryllium()) {
++	if (bergamota_board_beryllium() || bergamota_board_apollo()) {
+ 		vm_offset_t qs = ml_io_map(QSCRATCH_PA, 0x100);
+ 		if (qs != 0) {
+ 			volatile uint32_t *cfg = (volatile uint32_t *)(qs + 0x08);
+@@ -2083,7 +2083,7 @@
+ 	 * Boot-arg bergamotausbreset=1 forces the reset, 0 skips it on any board.
+ 	 */
+ 	uint32_t gctl_abl = dwc_rd(GCTL);
+-	int do_reset = bergamota_board_beryllium() ? 0 : 1;
++	int do_reset = (bergamota_board_beryllium() || bergamota_board_apollo()) ? 0 : 1;
+ 	PE_parse_boot_argn("bergamotausbreset", &do_reset, sizeof(do_reset));
+ 	if (fix & 2) {
+ 		do_reset = 1;
+@@ -2131,7 +2131,7 @@
+ 		printf("BERGAMOTA USB FIX: GUCTL1 0x%08x DCTL 0x%08x GUSB2PHYCFG 0x%08x\n",
+ 		    dwc_rd(0xc11c), dwc_rd(DCTL), dwc_rd(GUSB2PHYCFG_REG));
+ 	}
+-	if (bergamota_board_beryllium()) {
++	if (bergamota_board_beryllium() || bergamota_board_apollo()) {
+ 		/*
+ 		 * DWC3 >= 2.90a used at high speed only: Linux dwc3_core_init sets
+ 		 * GUCTL1.DEV_FORCE_20_CLK_FOR_30_CLK so the USB3 logic runs from the

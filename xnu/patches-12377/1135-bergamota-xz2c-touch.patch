@@ -1,0 +1,363 @@
+--- a/bsd/dev/bergamota_touch.c
++++ b/bsd/dev/bergamota_touch.c
+@@ -81,6 +81,10 @@
+ 	"SE14", 0x00a98000u, 0x18738u, (0x0fu << 18) | (1u << 28), 0x18734u,
+ 	33, 34, 2, 31, 32, 1080, 2246, false,
+ };
++static const struct touch_board touch_apollo = {
++	"SE5", 0x00894000u, 0x17740u, (1u << 15), 0x17738u,
++	85, 86, 1, 125, 99, 1080, 2160, false,
++};
+ static const struct touch_board *tb = &touch_bergamota;
+ /* GT9896 is Yellowstone in Xiaomi bergamota-r-oss, not the Berlin protocol. */
+ #define GOODIX_PID_REG   0x4022u
+@@ -169,18 +173,25 @@
+ }
+ 
+ static void
+-touch_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out, bool high)
++touch_gpio_at(vm_offset_t base, unsigned pin, unsigned mux, unsigned pull,
++    unsigned drive, bool out, bool high)
+ {
+ 	uint32_t off = TOUCH_GPIO_CFG(pin);
+-	uint32_t cfg = touch_rd(st.gpio, off);
++	uint32_t cfg = touch_rd(base, off);
+ 	if (out) {
+ 		/* Set the desired latch before enabling output (reset is active low). */
+-		touch_wr(st.gpio, TOUCH_GPIO_IO(pin),
+-		    (touch_rd(st.gpio, TOUCH_GPIO_IO(pin)) & ~2u) | (high ? 2u : 0u));
++		touch_wr(base, TOUCH_GPIO_IO(pin),
++		    (touch_rd(base, TOUCH_GPIO_IO(pin)) & ~2u) | (high ? 2u : 0u));
+ 	}
+ 	cfg &= ~0x3ffu;
+ 	cfg |= (mux << 2) | pull | (drive << 6) | (out ? 0x200u : 0u);
+-	touch_wr(st.gpio, off, cfg);
++	touch_wr(base, off, cfg);
++}
++
++static void
++touch_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out, bool high)
++{
++	touch_gpio_at(st.gpio, pin, mux, pull, drive, out, high);
+ }
+ 
+ static bool
+@@ -1056,6 +1067,302 @@
+ 	return true;
+ }
+ 
++/* ------------------------------------------------------------ apollo (Sony XZ2 Compact, SDM845) */
++
++#define AP_GCC_PA        0x00100000u
++#define AP_GCC_VOTE      0x5200cu
++#define AP_VOTE_BITS     ((1u << 6) | (1u << 7) | (1u << 15) | (1u << 16))
++#define AP_SE5_CBCR      0x17738u
++#define AP_SE5_CMD       0x1773cu
++#define AP_SE5_CFG       0x17740u
++#define AP_TLMM_BASE     0x03400000u
++#define AP_TLMM_SIZE     0xc00000u
++#define AP_TLMM_WEST_OFS 0x100000u
++#define AP_TLMM_NORTH_OFS 0x500000u
++#define AP_SE_PA         0x00894000u
++#define AP_TS_ADDR       0x2cu
++#define AP_GPIO_ATTN     125u
++#define AP_GPIO_RESET    99u
++#define AP_GPIO_VIO      133u
++#define AP_GPIO_SDA      85u
++#define AP_GPIO_SCL      86u
++
++static int
++apollo_clocks(void)
++{
++	touch_wr(st.gcc, AP_GCC_VOTE, touch_rd(st.gcc, AP_GCC_VOTE) | AP_VOTE_BITS);
++	uint32_t cfg = touch_rd(st.gcc, AP_SE5_CFG);
++	cfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;
++	touch_wr(st.gcc, AP_SE5_CFG, cfg);
++	touch_wr(st.gcc, AP_SE5_CMD, touch_rd(st.gcc, AP_SE5_CMD) | 0x3u);
++	if (!touch_wait_clear(st.gcc, AP_SE5_CMD, 1u)) {
++		printf("BERGAMOTA TOUCH: SE5 RCG update timeout cmd=%#x cfg=%#x\n",
++		    touch_rd(st.gcc, AP_SE5_CMD), touch_rd(st.gcc, AP_SE5_CFG));
++		return false;
++	}
++	for (unsigned i = 0; i < 200; ++i) {
++		uint32_t v = touch_rd(st.gcc, AP_SE5_CBCR);
++		if (!(v & (1u << 31))) {
++			printf("BERGAMOTA TOUCH: SE5 clock running vote=%#x cbcr=%#x\n",
++			    touch_rd(st.gcc, AP_GCC_VOTE), v);
++			return true;
++		}
++		touch_wait(1);
++	}
++	printf("BERGAMOTA TOUCH: SE5 clock still halted cbcr=%#x\n", touch_rd(st.gcc, AP_SE5_CBCR));
++	return false;
++}
++
++static uint8_t ap_f01_q, ap_f01_c, ap_f01_d;
++static uint8_t ap_f12_q, ap_f12_c, ap_f12_d;
++static uint8_t ap_doff[64], ap_coff[64];
++static uint8_t ap_finger_bytes = 8, ap_max_fingers = 10;
++static int ap_xraw = 1080, ap_yraw = 2160;
++
++static int
++ap_rmi_read(uint8_t reg, uint8_t *buf, unsigned len)
++{
++	int err = touch_msg(AP_TS_ADDR, &reg, 1, NULL, 0, true);
++	if (err) {
++		return err;
++	}
++	return touch_msg(AP_TS_ADDR, NULL, 0, buf, len, false);
++}
++
++static int
++ap_rmi_write(uint8_t reg, uint8_t val)
++{
++	uint8_t tx[2] = { reg, val };
++	return touch_msg(AP_TS_ADDR, tx, sizeof(tx), NULL, 0, false);
++}
++
++static int
++ap_query_offsets(uint8_t qid, uint8_t *off, unsigned n)
++{
++	uint8_t sp = 0, b[3 + 32];
++	if (ap_rmi_read(qid, &sp, 1) != 0 || sp == 0 || sp > 32) {
++		return -1;
++	}
++	uint8_t ind = 0;
++	if (ap_rmi_read((uint8_t)(qid + 1), &ind, 1) != 0) {
++		return -1;
++	}
++	unsigned sbytes = ind == 0 ? 3u : 1u;
++	if (ap_rmi_read((uint8_t)(qid + 1), b, sbytes + sp) != 0) {
++		return -1;
++	}
++	for (unsigned i = 0; i < n; ++i) {
++		off[i] = 0xff;
++	}
++	unsigned offset = 0;
++	for (unsigned i = 0; i < sp; ++i) {
++		uint8_t d = b[i + sbytes];
++		for (unsigned bit = 0; bit < 8; ++bit) {
++			unsigned idx = i * 8u + bit;
++			uint8_t v = (d & (1u << bit)) ? (uint8_t)offset++ : 0xffu;
++			if (idx < n) {
++				off[idx] = v;
++			}
++		}
++	}
++	return 0;
++}
++
++static bool
++ap_pdt(void)
++{
++	uint8_t buf[6];
++	ap_f01_q = ap_f01_c = ap_f01_d = 0;
++	ap_f12_q = ap_f12_c = ap_f12_d = 0;
++	for (int a = 0x00e9; a > 6; a -= 6) {
++		if (ap_rmi_read((uint8_t)a, buf, sizeof(buf)) != 0) {
++			printf("BERGAMOTA TOUCH: PDT read %#x failed irq=%#x\n", a, st.irq_status);
++			return false;
++		}
++		if (buf[5] == 0) {
++			break;
++		}
++		if (buf[5] == 0x01) {
++			ap_f01_q = buf[0]; ap_f01_c = buf[1]; ap_f01_d = buf[3];
++		} else if (buf[5] == 0x12) {
++			ap_f12_q = buf[0]; ap_f12_c = buf[2]; ap_f12_d = buf[3];
++		}
++	}
++	return ap_f01_d != 0 && ap_f12_d != 0 && ap_f01_q != 0 && ap_f12_q != 0;
++}
++
++static bool
++ap_f01_init(void)
++{
++	uint8_t id[11] = {0};
++	if (ap_rmi_write(ap_f01_c, 0x01) == 0) {
++		touch_wait(120);
++	}
++	if (ap_rmi_read((uint8_t)(ap_f01_q + 0x0bu), id, 10) == 0) {
++		char p[11];
++		for (unsigned i = 0; i < 10; ++i) {
++			p[i] = (id[i] >= 32 && id[i] < 127) ? (char)id[i] : '.';
++		}
++		p[10] = 0;
++		printf("BERGAMOTA TOUCH: RMI product id \"%s\"\n", p);
++	}
++	if (ap_rmi_write(ap_f01_c, 0x84) != 0) {
++		printf("BERGAMOTA TOUCH: F01 ctrl0 write failed irq=%#x\n", st.irq_status);
++		return false;
++	}
++	(void)ap_rmi_write((uint8_t)(ap_f01_c + 1u), 0x3f);
++	uint8_t st2[2] = {0};
++	if (ap_rmi_read(ap_f01_d, st2, sizeof(st2)) != 0) {
++		printf("BERGAMOTA TOUCH: F01 status read failed\n");
++		return false;
++	}
++	printf("BERGAMOTA TOUCH: F01 status=%#x int=%#x\n", st2[0], st2[1]);
++	return true;
++}
++
++static bool
++ap_f12_setup(void)
++{
++	if (ap_query_offsets(0x04, ap_coff, sizeof(ap_coff)) != 0 ||
++	    ap_query_offsets(0x07, ap_doff, sizeof(ap_doff)) != 0) {
++		printf("BERGAMOTA TOUCH: F12 register descriptors failed\n");
++		return false;
++	}
++	uint8_t b[4] = {0};
++	if (ap_coff[8] != 0xff && ap_rmi_read((uint8_t)(ap_f12_c + ap_coff[8]), b, 4) == 0) {
++		int mx = b[0] | (b[1] << 8), my = b[2] | (b[3] << 8);
++		printf("BERGAMOTA TOUCH: F12 max xy=%dx%d\n", mx, my);
++		if (mx > 0) ap_xraw = mx + 1;
++		if (my > 0) ap_yraw = my + 1;
++	}
++	if (ap_coff[23] != 0xff && ap_rmi_read((uint8_t)(ap_f12_c + ap_coff[23]), b, 2) == 0) {
++		if (b[1] > 0 && b[1] <= 10) ap_max_fingers = b[1];
++	}
++	if (ap_coff[28] != 0xff && ap_rmi_read((uint8_t)(ap_f12_c + ap_coff[28]), b, 1) == 0) {
++		unsigned n = 0;
++		for (unsigned i = 0; i < 8; ++i) n += (b[0] >> i) & 1u;
++		if (n >= 5 && n <= 16) ap_finger_bytes = (uint8_t)n;
++	}
++	printf("BERGAMOTA TOUCH: F12 q=%#x c=%#x d=%#x doff1=%#x doff15=%#x fingers=%u bytes=%u raw=%dx%d\n",
++	    ap_f12_q, ap_f12_c, ap_f12_d, ap_doff[1], ap_doff[15],
++	    ap_max_fingers, ap_finger_bytes, ap_xraw, ap_yraw);
++	return ap_doff[1] != 0xff && ap_doff[15] != 0xff;
++}
++
++static void
++ap_frame(void)
++{
++	uint8_t att[2] = {0};
++	int x[TOUCH_MAX] = {0}, y[TOUCH_MAX] = {0};
++	uint32_t mask = 0;
++	if (ap_rmi_read((uint8_t)(ap_f12_d + ap_doff[15]), att, 2) != 0) {
++		return;
++	}
++	unsigned val = att[0] | ((unsigned)att[1] << 8);
++	unsigned num = 0;
++	while (num < ap_max_fingers && num < TOUCH_MAX && val >= (1u << num)) {
++		num++;
++	}
++	if (num == 0) {
++		touch_report(0, st.x, st.y);
++		return;
++	}
++	uint8_t buf[TOUCH_MAX * 16];
++	if (ap_rmi_read((uint8_t)(ap_f12_d + ap_doff[1]), buf, num * ap_finger_bytes) != 0) {
++		return;
++	}
++	unsigned n = 0;
++	for (unsigned i = 0; i < num && n < TOUCH_MAX; ++i) {
++		const uint8_t *o = buf + i * ap_finger_bytes;
++		uint8_t tool = o[0];
++		if (tool != 1u && tool != 6u) {
++			continue;
++		}
++		int rx = o[1] | (o[2] << 8);
++		int ry = o[3] | (o[4] << 8);
++		int px = (int)((int64_t)rx * 1080 / ap_xraw);
++		int py = (int)((int64_t)ry * 2160 / ap_yraw);
++		if (px < 0) px = 0;
++		if (px > 1079) px = 1079;
++		if (py < 0) py = 0;
++		if (py > 2159) py = 2159;
++		x[n] = px; y[n] = py;
++		mask |= 1u << n;
++		n++;
++	}
++	touch_report(mask, x, y);
++}
++
++static void
++touch_apollo_thread(__unused void *arg, __unused wait_result_t result)
++{
++	unsigned delay_s = 5;
++	(void)PE_parse_boot_argn("bergamotatouchdelay", &delay_s, sizeof(delay_s));
++	printf("BERGAMOTA TOUCH: apollo RMI4 starting in %u s\n", delay_s);
++	touch_wait(delay_s * 1000u);
++
++	st.gcc = ml_io_map(AP_GCC_PA, 0x60000);
++	st.gpio = ml_io_map(AP_TLMM_BASE, AP_TLMM_SIZE);
++	st.se = ml_io_map(AP_SE_PA, 0x4000);
++	if (!st.gcc || !st.gpio || !st.se) {
++		printf("BERGAMOTA TOUCH: apollo MMIO map failed\n");
++		goto out;
++	}
++	touch_gpio_at(st.gpio + AP_TLMM_NORTH_OFS, AP_GPIO_RESET, 0, 3, 0, true, false);
++	touch_gpio_at(st.gpio + AP_TLMM_NORTH_OFS, AP_GPIO_VIO, 0, 3, 0, true, true);
++	touch_gpio_at(st.gpio + AP_TLMM_WEST_OFS, AP_GPIO_ATTN, 0, 3, 0, false, false);
++	touch_wait(150);
++	touch_gpio_at(st.gpio + AP_TLMM_NORTH_OFS, AP_GPIO_RESET, 0, 3, 0, true, true);
++	touch_wait(200);
++	touch_gpio_at(st.gpio + AP_TLMM_WEST_OFS, AP_GPIO_SDA, 1, 0, 0, false, false);
++	touch_gpio_at(st.gpio + AP_TLMM_WEST_OFS, AP_GPIO_SCL, 1, 0, 0, false, false);
++	if (!apollo_clocks()) {
++		goto out;
++	}
++	if (!touch_se_init()) {
++		printf("BERGAMOTA TOUCH: SE5 init failed\n");
++		goto out;
++	}
++	st.probing = true;
++	bool ok = ap_pdt();
++	if (ok) {
++		printf("BERGAMOTA TOUCH: PDT F01 q=%#x c=%#x d=%#x F12 q=%#x c=%#x d=%#x\n",
++		    ap_f01_q, ap_f01_c, ap_f01_d, ap_f12_q, ap_f12_c, ap_f12_d);
++		ok = ap_f01_init() && ap_f12_setup();
++	}
++	st.probing = false;
++	if (!ok) {
++		printf("BERGAMOTA TOUCH: apollo probe failed\n");
++		goto out;
++	}
++	printf("BERGAMOTA TOUCH: apollo ready, polling every 10 ms\n");
++	unsigned errors = 0;
++	while (!st.dead) {
++		uint8_t st2[2] = {0};
++		if (ap_rmi_read(ap_f01_d, st2, 2) != 0) {
++			if (++errors == 20) {
++				printf("BERGAMOTA TOUCH: F01 read keeps failing irq=%#x\n", st.irq_status);
++			}
++			if (errors > 200) {
++				break;
++			}
++			touch_wait(10);
++			continue;
++		}
++		if (st2[0] & 0x80) {
++			printf("BERGAMOTA TOUCH: controller unconfigured, reinit\n");
++			(void)ap_f01_init();
++		}
++		ap_frame();
++		errors = 0;
++		touch_wait(10);
++	}
++	touch_report(0, st.x, st.y);
++out:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
+ static void
+ touch_thread(void *arg, wait_result_t result)
+ {
+@@ -1216,6 +1523,15 @@
+ 	if (bergamota_board_beryllium()) {
+ 		tb = &touch_beryllium;
+ 		st.irq_hint = 1; /* bit-banged reads are slow: only on IRQ edges or while touched */
++	} else if (bergamota_board_apollo()) {
++		tb = &touch_apollo;
++		kern_return_t kr = kernel_thread_start(touch_apollo_thread, NULL, &thread);
++		if (kr == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		} else {
++			printf("BERGAMOTA TOUCH: thread start failed %d\n", kr);
++		}
++		return;
+ 	}
+ 	(void)PE_parse_boot_argn("bergamotatouch", &enabled, sizeof(enabled));
+ 	(void)PE_parse_boot_argn("bergamotatouchirq", &st.irq_hint, sizeof(st.irq_hint));
